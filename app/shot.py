@@ -39,6 +39,14 @@ FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 # kbit/s it scored within a point of superfast (VMAF 77.9 to 78.0, 92.4 to
 # 92.8) in three quarters of the time; ultrafast as it comes scored 2-3 lower
 QUICK = ["-preset", "ultrafast", "-coder", "cabac", "-deblock", "0:0"]
+# and the two that encode on an NVIDIA card (h264_nvenc), which leaves the
+# CPU to the decoding and scaling: those then set the pace, about 1.5 ms a
+# frame on k3s-gpu, where x264 with QUICK took 2.6-3.5. "nvenc" is the
+# card's preset p4; "nvenc-quick" is p1, which on a 1.7 megapixel canvas ran
+# 590 frames a second to p4's 405 and scored the same (VMAF 96.6, 96.8).
+# Slower presets, lookahead and adaptive quantisation cost time and scored
+# no better
+NVENC = {"nvenc": "p4", "nvenc-quick": "p1"}
 
 
 @dataclass
@@ -273,12 +281,25 @@ async def probe_rate(item: dict, w: int, h: int, fit: str, timeout: float = 2.0)
             await proc.wait()
 
 
-def command(shot: Shot, preset: str = "veryfast", audio: int = 160) -> list[str]:
+def encoder(preset: str, kbps: int | None = None) -> list[str]:
+    """The video encoder's arguments: `preset` is one of x264's, "quick"
+    (QUICK) or one of NVENC's; `kbps` holds the video to that bitrate. Each
+    aims at a quality, crf 21 or the card's nearest to it, and the bitrate is
+    a ceiling on that. NVENC is given it as the target too: with a ceiling
+    alone it ran 30-40% over a low one."""
+    if preset in NVENC:
+        rate = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"] if kbps else ["-b:v", "0"]
+        return ["-c:v", "h264_nvenc", "-preset", NVENC[preset], "-tune", "hq", "-rc", "vbr", "-cq", "22", *rate, "-profile:v", "high"]
+    rate = ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k"] if kbps else []
+    return ["-c:v", "libx264", *(QUICK if preset == "quick" else ["-preset", preset]), "-crf", "21", *rate, "-profile:v", "high", "-level", "5.1"]
+
+
+def command(shot: Shot, preset: str = "veryfast", audio: int = 160, kbps: int | None = None) -> list[str]:
     """ffmpeg reading each video through the tunnel and then the card png on
     stdin, everything up to the output: the caller adds where it goes. The
     card is the last input, so ffmpeg opens the videos before it waits for
-    it. `preset` is one of x264's or "quick" (QUICK); `audio` is the sound's
-    bitrate, in kbit/s."""
+    it. `preset` and `kbps` are the video encoder's (encoder); `audio` is the
+    sound's bitrate, in kbit/s."""
     L, p = shot.layout, shot.plan
     dur = float(p.args[0]) if p.args else 0
     argv = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-filter_complex_threads", str(FILTER_THREADS)]
@@ -301,8 +322,7 @@ def command(shot: Shot, preset: str = "veryfast", audio: int = 160) -> list[str]
     argv += ["-filter_complex", ";".join(parts), "-map", f"[{out}]"]
     if not any(c.master and c.item.get("mute") for c in L.cells):
         argv += ["-map", f"{master}:a?"]
-    argv += ["-c:v", "libx264", *(QUICK if preset == "quick" else ["-preset", preset]), "-crf", "21", "-profile:v", "high", "-level", "5.1",
-             "-r", str(shot.fps), "-c:a", "aac", "-b:a", f"{audio}k", "-shortest"]
+    argv += [*encoder(preset, kbps), "-r", str(shot.fps), "-c:a", "aac", "-b:a", f"{audio}k", "-shortest"]
     if dur:
         argv += ["-t", f"{dur:.3f}"]
     return argv

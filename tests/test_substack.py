@@ -373,11 +373,12 @@ def test_the_smallest_file_that_fills_the_cell_is_read():
 
 
 def test_a_long_video_is_drawn_smaller(monkeypatch):
-    monkeypatch.setattr(embed, "_rate", embed.RENDER_RATE)
+    monkeypatch.setattr(embed, "_rate", {"cpu": embed.RENDER_RATE, "gpu": embed.GPU_RATE})
     L = card.layout(substack._normalize(raw(1, attachments=[dict(LONG)])))
-    assert embed._fit(L, 10)[:2] == (1.0, embed.PRESET) and embed._fit(L, 0)[:2] == (1.0, embed.PRESET)
-    assert embed._fit(L, 600)[0] == embed.MIN_SCALE
-    k, preset, _ = embed._fit(L, 120)
+    fit = lambda dur, **kw: embed._fit(L.width, L.height, dur, **kw)
+    assert fit(10)[:2] == (1.0, embed.PRESET) and fit(0)[:2] == (1.0, embed.PRESET)
+    assert fit(600) is None and fit(600, must=True)[0] == embed.MIN_SCALE
+    k, preset, _ = fit(120, must=True)
     assert embed.MIN_SCALE < k < 1 and preset == "quick"
     small = shot.scaled(L, k)
     assert small.width % 2 == small.height % 2 == 0

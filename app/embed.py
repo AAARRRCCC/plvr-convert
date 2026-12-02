@@ -18,12 +18,20 @@ whole, with ranges, since chat apps seek in a video instead of reading it
 once. Discord reads the whole file before it shows the preview and gives up
 after about ten seconds, so the render is fitted to that (_fit): the bitrate
 keeps the file near TARGET_MB, and a video too long to compose at the png's
-2x in RENDER_SECONDS is encoded with x264's quickest settings and, past what
-those manage, drawn smaller, down to 1x, each video read from the smallest of
-its files that fills its cell. The speed that is fitted to is the one the
-last renders ran at. A render that still runs past Discord's wait is cut
-short in the preview. A video longer than MAX_RENDER is not drawn: the post
-goes out as a plain embed, name, text and the site's own video file.
+2x in RENDER_SECONDS gets the encoder's quickest settings and, past what
+those manage, is drawn a little smaller, down to FAST_SCALE (x264 only: the
+card gains little from a smaller canvas), each video read from the smallest
+of its files that fills its cell. The speed that is fitted
+to is the one the last renders ran at. The video is encoded by the node's
+NVIDIA card when there is one and it has a session free, else by x264.
+
+A video too long for that is not squeezed into it. Discord gets a page that
+says so (_notice): how long the render takes, to send the link again then,
+and the start and end flags for a part that plays at once. The render runs
+meanwhile at full size, to LONG_MB, which is what the uplink sends whole in
+Discord's wait once the file is there, and is kept for LONG_TTL. A video
+longer than MAX_RENDER is not drawn: the post goes out as a plain embed,
+name, text and the site's own video file.
 
 Flags in the link's query string (v2=image, q=0, theme=light, start=0:30 ...)
 change the render; flags.py lists them. Each set of flags is its own render,
@@ -63,6 +71,7 @@ Run with
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import html
@@ -71,6 +80,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import time
 from urllib.parse import parse_qsl
 from contextlib import asynccontextmanager
@@ -99,24 +109,52 @@ QUEUE = int(os.environ.get("RENDER_QUEUE", 20))      # posts waiting or renderin
 MAX_RENDER = float(os.environ.get("MAX_RENDER", shot.MAX_DURATION))  # seconds: a longer video goes out as the site's own file
 # How fast ffmpeg composes with the quick settings, in megapixel-frames a
 # second (canvas pixels times frames), before any render has been timed:
-# k3s-gpu's i7-10700K ran 460-670 on two long posts. From then on the
-# rate is the one the last renders ran at (_learn), kept within RATE_SPAN of
-# this, so a busy node draws smaller instead of running past Discord's wait.
+# k3s-gpu's i7-10700K ran 460-670 on two long posts with x264, and 670-1000
+# with the RTX 3070 encoding. From then on the rate is the one the last
+# renders ran at (_learn), kept within RATE_SPAN of this, so a busy node
+# draws smaller instead of running past Discord's wait.
 RENDER_RATE = float(os.environ.get("RENDER_RATE", 450))
+GPU_RATE = float(os.environ.get("GPU_RATE", 650))
 RATE_SPAN = (0.6, 1.4)
 # seconds a compose is fitted to: Discord's ten, less reading the post,
 # drawing the card and sending the last of the file
 RENDER_SECONDS = float(os.environ.get("RENDER_SECONDS", 6))
-MIN_SCALE = 0.5   # of the 2x canvas: a pixel per css pixel, below which the text is hard to read
-# x264's preset for a video there is time to spare on; a longer one gets
-# shot.QUICK, which composes in about SLOWER of the time
+# of the 2x canvas. A video that would have to be drawn smaller than
+# FAST_SCALE to be composed in time is a long one, rendered at full size
+# behind a notice. With the card encoding, any smaller is: there the time
+# goes to decoding and scaling the video, which a smaller canvas barely
+# shortens. MIN_SCALE, a pixel per css pixel, is only for a compose that has
+# to be quick after all: its node got busy, or the card refused it
+FAST_SCALE = 0.75
+MIN_SCALE = 0.5
+# kbit/s a megapixel of canvas needs to not look crushed: a video whose
+# share of TARGET_MB is under it is a long one too
+FAIR_KBPS = 500
+# The encoder for a video there is time to spare on, and what share of the
+# time the quick one takes: x264's PRESET against shot.QUICK, and the card's
+# p4 against p1
 PRESET = os.environ.get("X264_PRESET", "superfast")
 SLOWER = 0.75
+NV_SLOWER = 0.7
+# NVENC: "auto" uses the card when the driver's device is in the container,
+# "0" never. At most GPU_RENDERS sessions at once from this process: the
+# card is shared (a few hundred MB of its memory each), and one it refuses
+# is encoded by x264 instead, as is every compose for GPU_RETRY seconds after
+NVENC = os.environ.get("NVENC", "auto")
+GPU_RENDERS = int(os.environ.get("GPU_RENDERS", 2))
+GPU_RETRY = 60
 # Discord downloads the whole video while it builds the preview and gives up
 # after about ten seconds, so the file is held to a size the house uplink
 # (about 4 MB/s, measured through the tunnel) sends well inside that while
 # it is still being composed: the bitrate comes from the video's length
 TARGET_MB = float(os.environ.get("TARGET_MB", 16))
+# A long render is whole on disk before Discord asks for it, so all of the
+# wait goes to sending it. One runs at a time, at low priority, with x264's
+# LONG_PRESET when the card isn't encoding (about LONG_SLOWER of QUICK's speed)
+LONG_MB = float(os.environ.get("LONG_MB", 32))
+LONG_PRESET = os.environ.get("LONG_X264_PRESET", "veryfast")
+LONG_SLOWER = 0.75
+LONG_TTL = int(os.environ.get("LONG_TTL", 86400))
 MAXRATE_KBPS = 3000
 MIN_KBPS = 200
 # seconds between keyframes. A keyframe carries the whole card again: at 2s
@@ -174,19 +212,23 @@ class Cancelled(Exception):
 
 _jobs: dict[str, asyncio.Task] = {}
 _slots = asyncio.Semaphore(RENDERS)
+_began: dict[str, float] = {}               # per running post render: when it started
+_verdicts: dict[str, asyncio.Future] = {}   # and whether it is a long one, once it knows
+_long_slot = asyncio.Semaphore(1)           # long composes, one at a time
 
 
 def _meta(name: str, ttl: int = RENDER_TTL) -> dict | None:
     """The finished render's description, if there is a fresh one on disk; a
-    gif's is never stale."""
+    gif's is never stale, and a long render's is fresh for LONG_TTL."""
     for d, limit in ((DIR, ttl), (GIF_DIR, None)):
         p = d / f"{name}.json"
         try:
-            if limit is not None and time.time() - p.stat().st_mtime > limit:
-                continue
-            return json.loads(p.read_text(encoding="utf-8"))
+            age = time.time() - p.stat().st_mtime
+            m = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        if limit is None or age <= (LONG_TTL if m.get("long") else limit):
+            return m
     return None
 
 
@@ -212,7 +254,22 @@ def _site(rid: str) -> str:
 
 def render(tid: str, f: flags.Flags) -> asyncio.Task:
     """The render of one post with these flags, started if it isn't already running."""
-    return _start(_name(tid, f), lambda info: _render_job(tid, f, info))
+    name = _name(tid, f)
+    fresh = name not in _jobs
+    t = _start(name, lambda info: _render_job(tid, f, info))
+    if fresh:
+        _began[name] = time.time()
+        v = _verdicts[name] = asyncio.get_running_loop().create_future()
+        # a render that ends without saying is not a long one
+        t.add_done_callback(lambda t: (_began.pop(name, None), _verdicts.pop(name, None), v.done() or v.set_result(False)))
+    return t
+
+
+async def is_long(tid: str, f: flags.Flags) -> bool:
+    """Whether the render of this post that is running is a long one, once
+    it knows; False when none is."""
+    v = _verdicts.get(_name(tid, f))
+    return bool(v and await asyncio.shield(v))
 
 
 def render_profile(pid: str, f: flags.Flags) -> asyncio.Task:
@@ -311,6 +368,14 @@ async def _render_job(tid: str, f: flags.Flags, info: dict) -> dict:
     L = s.layout
     meta = _describe(tid, post, L, f)
     info["ext"] = meta["ext"]
+    # decided once, here, at the frame rate every video is taken to have
+    # until its own is read: the page Discord gets goes by it too
+    long = meta["ext"] == "mp4" and _fit(L.width, L.height, float(s.plan.args[0]) if s.plan.args else 0, Fraction(shot.FPS), _composing, _gpu()) is None
+    if long:
+        meta["long"] = True
+    v = _verdicts.get(name)
+    if v and not v.done():
+        v.set_result(long)
     try:
         waited = time.monotonic()
         async with _slots:
@@ -327,7 +392,7 @@ async def _render_job(tid: str, f: flags.Flags, info: dict) -> dict:
         raise
     finally:
         _whole.discard(name)
-    log.info("rendered %s%s %s %dx%d in %.1fs", tid, f.query(), meta["ext"], meta["width"], meta["height"], time.time() - t0)
+    log.info("rendered %s%s %s %dx%d in %.1fs%s", tid, f.query(), meta["ext"], meta["width"], meta["height"], time.time() - t0, ", a long one" if long else "")
     await asyncio.to_thread(_prune_gifs if meta["ext"] == "gif" else _prune)
     return meta
 
@@ -372,14 +437,14 @@ async def _make_files(s: shot.Shot, L: card.Layout, post: dict, f: flags.Flags, 
     drawing = asyncio.create_task(asyncio.to_thread(card.draw, L, False))
     drawing.add_done_callback(lambda t: t.cancelled() or t.exception())
 
-    async def poster() -> bytes:
-        return await asyncio.to_thread(card.png, await drawing)
+    async def poster() -> None:
+        # written as soon as it is drawn: a request for it doesn't wait on the video
+        _write(DIR / f"{name}.png", await asyncio.to_thread(card.png, await drawing))
 
     if L.cells:
-        png, _ = await asyncio.gather(poster(), _mp4(s, DIR / f"{name}.mp4", drawing))
+        await asyncio.gather(poster(), _mp4(s, DIR / f"{name}.mp4", drawing, bool(meta.get("long"))))
     else:
-        png = await poster()
-    _write(DIR / f"{name}.png", png)
+        await poster()
 
 
 def _lone_gif(post: dict, f: flags.Flags) -> dict | None:
@@ -432,56 +497,45 @@ async def _gif(item: dict, dest: Path, f: flags.Flags) -> None:
     tmp.replace(dest)
 
 
-_composing = 0          # ffmpeg composes running in this process
+_composing = 0          # ffmpeg composes running in this process, the long ones aside
 _composes = 0           # and how many it has started
-_rate = RENDER_RATE     # megapixel-frames a second the quick settings ran at lately
+_rate = {"cpu": RENDER_RATE, "gpu": GPU_RATE}   # megapixel-frames a second the quick settings ran at lately
 _whole: set[str] = set()   # renders whose mp4 ffmpeg has finished, the rest of the render still to do
+_gpu_using = 0          # composes encoding on the card
+_gpu_off_until = 0.0    # time.monotonic() before which the card isn't tried again
 
 
-async def _mp4(s: shot.Shot, dest: Path, drawing: asyncio.Future) -> None:
+class _Refused(Exception):
+    """The card wouldn't start an encode, and nothing was written."""
+
+
+def _gpu() -> bool:
+    """Whether the next compose may encode on the card."""
+    on = NVENC == "1" or NVENC == "auto" and os.path.exists("/dev/nvidiactl")
+    return on and _gpu_using < GPU_RENDERS and time.monotonic() >= _gpu_off_until
+
+
+async def _mp4(s: shot.Shot, dest: Path, drawing: asyncio.Future, long: bool = False) -> None:
     """Compose straight into dest as a fragmented mp4, so it can be streamed
     while it grows; the json written after it is what marks it finished.
     ffmpeg is started before the card is drawn and opens the videos while it
-    waits for it on stdin."""
-    global _composing, _composes
+    waits for it on stdin. A long render is composed whole, one at a time."""
+    global _gpu_off_until
     dur = float(s.plan.args[0]) if s.plan.args else 0
     lead = next(c for c in s.cells if c.master)
     rate, _ = await asyncio.gather(shot.probe_rate(lead.item, 1, 1, lead.fit), _files(s))
-    k, preset, fps = _fit(s.layout, dur, rate, _composing)
-    small = dataclasses.replace(s, layout=shot.scaled(s.layout, k), fps=fps)
-    W, H = small.layout.width, small.layout.height
-    kbps, audio = _rates(dur)
-    argv = shot.command(small, preset, audio) + (["-ac", "1"] if audio < 64 else [])
-    argv += ["-g", str(round(GOP_SECONDS * fps)), "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k", "-f", "mp4", "-movflags", FRAG, str(dest)]
-    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    _composing += 1
-    _composes += 1
-    mine = _composes if _composing == 1 else 0
     try:
-        holes = await asyncio.to_thread(lambda im: card.png(card.punched(im, s.layout), (W, H), 1), await drawing)
-        t0 = time.monotonic()
-        _, err = await asyncio.wait_for(proc.communicate(holes), RENDER_TIMEOUT)
-    except asyncio.TimeoutError:
-        raise rs.ResolveError("the video took too long to compose")
-    finally:
-        _composing -= 1
-        # cancelling the task, or a card that couldn't be drawn, leaves
-        # ffmpeg running unless it is killed here
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
-    if proc.returncode != 0:
-        lines = err.decode(errors="replace").strip().splitlines()
-        raise rs.ResolveError("the video couldn't be composed: " + (lines[-1][:160] if lines else "unknown error"))
-    # a request streaming the file as it grew ends here, not after the repack
-    _whole.add(dest.stem)
-    took = time.monotonic() - t0
-    did = W * H / 1e6 * dur * float(fps) / took if took else 0
-    log.info("composed %s at %.2f of 2x, %dx%d, %s, %.5g fps, %dk: %.0fs of video in %.1fs, %.0f megapixel-frames/s", dest.stem, k, W, H, preset,
-             float(fps), kbps, dur, took, did)
-    if mine == _composes:
-        # no other compose ran beside it
-        _learn(did, preset, took)
+        # an expired render's file, which a stream would take for this one's
+        dest.unlink(missing_ok=True)
+    except OSError:
+        pass
+    async with _long_slot if long else contextlib.nullcontext():
+        try:
+            await _compose(s, dest, drawing, dur, rate, long, _gpu())
+        except _Refused as e:
+            _gpu_off_until = time.monotonic() + GPU_RETRY
+            log.warning("the card refused %s, x264 takes it and the next %ds: %s", dest.stem, GPU_RETRY, e)
+            await _compose(s, dest, drawing, dur, rate, long, False)
     # repack with the index up front for players that seek; a stream still
     # reading the fragmented file keeps its handle, and if the swap fails
     # the fragmented file plays as it is
@@ -498,45 +552,121 @@ async def _mp4(s: shot.Shot, dest: Path, drawing: asyncio.Future) -> None:
         packed.unlink(missing_ok=True)
 
 
-def _fit(L: card.Layout, dur: float, rate: Fraction = Fraction(shot.FPS), others: int = 0) -> tuple[float, str, Fraction]:
-    """How a video `dur` long is composed inside RENDER_SECONDS: how much of
-    the 2x canvas it is drawn at, with which x264 settings, at what frame
-    rate. All of it with PRESET when that fits; else the quick settings,
-    and what those can't do in time is drawn smaller, down to MIN_SCALE;
-    a video too long even for that keeps every other frame. `rate` is the
-    lead video's own frame rate, `others` the composes already running,
-    which share the node. A video of unknown length is drawn whole."""
+async def _compose(s: shot.Shot, dest: Path, drawing: asyncio.Future, dur: float, rate: Fraction, long: bool, gpu: bool) -> None:
+    """One run of ffmpeg into dest, encoding on the card or with x264."""
+    global _composing, _composes, _gpu_using
+    if long:
+        k, preset, fps = 1.0, "nvenc" if gpu else LONG_PRESET, rate
+    else:
+        k, preset, fps = _fit(s.layout.width, s.layout.height, dur, rate, _composing, gpu, must=True)
+    small = dataclasses.replace(s, layout=shot.scaled(s.layout, k), fps=fps)
+    W, H = small.layout.width, small.layout.height
+    kbps, audio = _rates(dur, LONG_MB if long else TARGET_MB)
+    argv = shot.command(small, preset, audio, kbps) + (["-ac", "1"] if audio < 64 else [])
+    argv += ["-g", str(round(GOP_SECONDS * fps)), "-f", "mp4", "-movflags", FRAG, str(dest)]
+    if long and shutil.which("nice"):
+        # behind the composes that have Discord waiting
+        argv = ["nice", "-n", "10"] + argv
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _composing += not long
+    _gpu_using += gpu
+    _composes += 1
+    mine = _composes if _composing == 1 and not long else 0
+    try:
+        holes = await asyncio.to_thread(lambda im: card.png(card.punched(im, s.layout), (W, H), 1), await drawing)
+        t0 = time.monotonic()
+        _, err = await asyncio.wait_for(proc.communicate(holes), RENDER_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise rs.ResolveError("the video took too long to compose")
+    finally:
+        _composing -= not long
+        _gpu_using -= gpu
+        # cancelling the task, or a card that couldn't be drawn, leaves
+        # ffmpeg running unless it is killed here
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    if proc.returncode != 0:
+        lines = err.decode(errors="replace").strip().splitlines()
+        why = lines[-1][:160] if lines else "unknown error"
+        # the card out of sessions or memory fails as the encoder opens,
+        # before the file has its first byte: nothing was streamed
+        if gpu and re.search(rb"nvenc|cuda|nvidia", err, re.I) and not (dest.exists() and dest.stat().st_size):
+            raise _Refused(why)
+        raise rs.ResolveError("the video couldn't be composed: " + why)
+    # a request streaming the file as it grew ends here, not after the repack
+    _whole.add(dest.stem)
+    took = time.monotonic() - t0
+    did = W * H / 1e6 * dur * float(fps) / took if took else 0
+    log.info("composed %s%s at %.2f of 2x, %dx%d, %s, %.5g fps, %dk: %.0fs of video in %.1fs, %.0f megapixel-frames/s", dest.stem, ", a long one," if long else "",
+             k, W, H, preset, float(fps), kbps, dur, took, did)
+    if mine == _composes:
+        # no other compose ran beside it
+        _learn(did, preset, took)
+
+
+def _fit(w: int, h: int, dur: float, rate: Fraction = Fraction(shot.FPS), others: int = 0, gpu: bool = False, must: bool = False) -> tuple[float, str, Fraction] | None:
+    """How a video `dur` long on a `w` by `h` canvas is composed inside
+    RENDER_SECONDS: how much of the 2x canvas it is drawn at, with which
+    encoder settings, at what frame rate. All of it with the slower settings
+    when that fits; else the quick ones, and what those can't do in time is
+    drawn smaller, down to FAST_SCALE, or not at all when the card encodes.
+    None for a video too long for that, or for a fair bitrate inside
+    TARGET_MB: it is a long one. With `must` there is always an answer, down
+    to MIN_SCALE. `rate` is the lead video's
+    own frame rate, `others` the composes already running, which share the
+    node; `gpu`, whether the card encodes. A video of unknown length is
+    drawn whole."""
+    best, quick, slower, kind = ("nvenc", "nvenc-quick", NV_SLOWER, "gpu") if gpu else (PRESET, "quick", SLOWER, "cpu")
     if not dur:
-        return 1.0, PRESET, rate
-    work = L.width * L.height / 1e6 * dur * float(rate)
-    budget = _rate * RENDER_SECONDS / (1 + others)
-    if work <= budget * SLOWER:
-        return 1.0, PRESET, rate
-    k = math.sqrt(budget / work)
-    if k < MIN_SCALE and rate >= 24:
-        rate, k = rate / 2, k * math.sqrt(2)
-    return max(MIN_SCALE, min(1.0, k)), "quick", rate
+        return 1.0, best, rate
+    work = w * h / 1e6 * dur * float(rate)
+    budget = _rate[kind] * RENDER_SECONDS / (1 + others)
+    k = min(1.0, math.sqrt(budget / work))
+    if not must and (k < (1.0 if gpu else FAST_SCALE) or _rates(dur)[0] < FAIR_KBPS * w * h / 1e6 * k * k):
+        return None
+    if work <= budget * slower:
+        return 1.0, best, rate
+    return max(MIN_SCALE, k), quick, rate
 
 
 def _learn(did: float, preset: str, took: float) -> None:
     """Take a compose that ran alone into the rate the next is fitted to. A
-    short one is mostly ffmpeg starting, and says little."""
-    global _rate
+    short one is mostly ffmpeg starting, and says little. The card's slower
+    preset is taken as it ran: it is only slower where the encoder, not the
+    scaling, sets the pace, so its rate never promises too much."""
     if took < 2 or not did:
         return
-    quick = did if preset == "quick" else did / SLOWER
-    lo, hi = (RENDER_RATE * x for x in RATE_SPAN)
-    _rate = max(lo, min(hi, 0.7 * _rate + 0.3 * quick))
+    kind = "gpu" if preset in shot.NVENC else "cpu"
+    base = GPU_RATE if kind == "gpu" else RENDER_RATE
+    quick = did if preset in ("quick", *shot.NVENC) else did / SLOWER
+    lo, hi = (base * x for x in RATE_SPAN)
+    _rate[kind] = max(lo, min(hi, 0.7 * _rate[kind] + 0.3 * quick))
 
 
-def _rates(dur: float) -> tuple[int, int]:
-    """The video's and the sound's bitrate in kbit/s for a file near
-    TARGET_MB: the sound takes less of a long video's, and under 64 is mono."""
+def _rates(dur: float, mb: float = TARGET_MB) -> tuple[int, int]:
+    """The video's and the sound's bitrate in kbit/s for a file near `mb`:
+    the sound takes less of a long video's, and under 64 is mono."""
     if not dur:
         return MAXRATE_KBPS, 128
-    total = TARGET_MB * 8000 / dur
+    total = mb * 8000 / dur
     audio = 128 if total >= 1000 else 96 if total >= 500 else 64 if total >= 300 else 48
     return int(min(MAXRATE_KBPS, max(MIN_KBPS, total - audio))), audio
+
+
+def _eta(w: int, h: int, dur: float) -> float:
+    """Seconds a long render of this video takes, about."""
+    rate = _rate["gpu"] * NV_SLOWER if _gpu() else _rate["cpu"] * LONG_SLOWER
+    return 5 + w * h / 1e6 * dur * shot.FPS / rate
+
+
+def _fits(w: int, h: int, dur: float) -> float:
+    """The longest part of this video, in seconds, that is composed at once
+    on a node with nothing else to compose."""
+    d = dur
+    while d > 10 and _fit(w, h, d, Fraction(shot.FPS), 0, _gpu()) is None:
+        d -= 5
+    return d
 
 
 async def _files(s: shot.Shot) -> None:
@@ -573,6 +703,14 @@ async def _tail(path: Path, job: asyncio.Task):
                 await asyncio.sleep(0.05)
 
 
+def _drawn(p: Path, since: float | None) -> bool:
+    """Whether a file is there and was written by the render that began at `since`, not one before it."""
+    try:
+        return since is not None and p.stat().st_mtime >= since - 1
+    except OSError:
+        return False
+
+
 def _write(p: Path, data: bytes) -> None:
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_bytes(data)
@@ -580,15 +718,23 @@ def _write(p: Path, data: bytes) -> None:
 
 
 def _prune() -> None:
-    """Drop renders past their TTL, then the oldest until under MAX_BYTES."""
+    """Drop renders past their TTL, a long one's being LONG_TTL, then the
+    oldest until under MAX_BYTES."""
     now = time.time()
+    long = set()
+    for p in DIR.glob("*.json"):
+        try:
+            if json.loads(p.read_text(encoding="utf-8")).get("long"):
+                long.add(p.stem)
+        except (OSError, ValueError):
+            pass
     files = []
     for p in DIR.iterdir():
         try:
             st = p.stat()
         except OSError:
             continue
-        if now - st.st_mtime > RENDER_TTL + 600:
+        if now - st.st_mtime > (LONG_TTL if p.stem.split(".")[0] in long else RENDER_TTL) + 600:
             p.unlink(missing_ok=True)
         else:
             files.append((st.st_mtime, st.st_size, p))
@@ -827,6 +973,14 @@ async def _serve(name: str, f: flags.Flags, req: Request):
                 what = f"{tid}{f.query()} to {_asker(req)}"
                 log.info("streaming %s mid-render", what)
                 return StreamingResponse(_timed(_tail(DIR / f"{stem}.mp4", job), t0, what), media_type="video/mp4", headers={"Cache-Control": "no-store"})
+        if ext == "png" and _meta(stem) is None:
+            # a video post's png is its poster, drawn seconds in: it doesn't
+            # wait for the video, which for a long one is a minute away
+            job, png = render(tid, f), DIR / f"{stem}.png"
+            while not job.done() and not _drawn(png, _began.get(stem)):
+                await asyncio.sleep(0.05)
+            if not job.done():
+                return FileResponse(png, media_type="image/png", headers={"Cache-Control": f"public, max-age={RENDER_TTL}"})
         meta = await media(tid, f)
     except Busy:
         return Response(status_code=503, headers={"Retry-After": "30"})
@@ -885,6 +1039,22 @@ def _card(req: Request, title: str, text: str, image: str | None = None, color: 
 <meta name="twitter:card" content="{'summary_large_image' if image else 'summary'}">
 {head}
 </head><body></body></html>""", headers={"Cache-Control": "no-store"})
+
+
+def _clock(seconds: float) -> str:
+    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+def _notice(req: Request, m: dict, dur: float) -> HTMLResponse:
+    """What Discord shows for a video too long to send it in its wait: the
+    post's image, when the render is done, and how to take a part of it."""
+    eta = _eta(m["width"], m["height"], dur)
+    wait = f"{math.ceil(eta / 10) * 10} seconds" if eta <= 40 else "a minute" if eta <= 80 else f"{round(eta / 60)} minutes"
+    part = _fits(m["width"], m["height"], dur) // 10 * 10
+    log.info("notice for %s%s: %s long, ready in about %.0fs, a part up to %ds plays at once", m["id"], m["query"], _clock(dur), eta, part)
+    text = (f"Send the link again then and it plays. If Discord shows this again, it kept it: put ?again on the link. "
+            f"A part of the video up to {_clock(part)} long plays at once: put start and end on the link, like ?start=1:00&end={_clock(60 + min(part, 60))}")
+    return _card(req, f"This video is {_clock(dur)} long. It will be ready in about {wait}", text, _file(_base(req), m, "png"))
 
 
 def _guide_values(req: Request) -> dict:
@@ -1009,6 +1179,9 @@ async def post(path: str, req: Request):
             # the mp4 as it is written, or wait on the png
             render(tid, f)
             meta = await asyncio.to_thread(_pending, tid, post_, f)
+            if discord and meta["ext"] == "mp4" and await is_long(tid, f):
+                # Discord would give up on the file long before it is done
+                return _notice(req, meta, _length(lead, f))
     except Busy:
         return _onward(req)
     except rs.ResolveError as e:

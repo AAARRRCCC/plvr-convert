@@ -19,7 +19,8 @@ from app.plan import Plan
 def offline(monkeypatch):
     monkeypatch.setattr(shot, "assert_public", lambda url: None)
     monkeypatch.setattr(shot, "_urlfor", lambda f: f.url)
-    monkeypatch.setattr(embed, "_rate", embed.RENDER_RATE)
+    monkeypatch.setattr(embed, "_rate", {"cpu": embed.RENDER_RATE, "gpu": embed.GPU_RATE})
+    monkeypatch.setattr(embed, "NVENC", "0")
 
 
 def cell(x, y, w, h, radius=32, corners=(True,) * 4, master=False, fit="contain", **item) -> card.Cell:
@@ -138,6 +139,17 @@ def test_quick_is_ultrafast_with_cabac_and_deblocking():
     assert argv[argv.index("-r") + 1] == "25"
 
 
+def test_a_bitrate_is_a_ceiling_for_x264_and_the_target_too_for_the_card():
+    L = card.Layout(1196, 832, {}, [], [cell(128, 136, 1036, 584, master=True)])
+    argv = shot.command(a_shot(L), "quick", 96, 1200)
+    assert argv[argv.index("-c:v") + 1] == "libx264" and argv[argv.index("-crf") + 1] == "21" and "-b:v" not in argv
+    assert argv[argv.index("-maxrate") + 1] == "1200k" and argv[argv.index("-bufsize") + 1] == "2400k"
+    argv = shot.command(a_shot(L), "nvenc-quick", 96, 1200)
+    assert argv[argv.index("-c:v") + 1] == "h264_nvenc" and argv[argv.index("-preset") + 1] == "p1" and "-crf" not in argv
+    assert argv[argv.index("-b:v") + 1] == argv[argv.index("-maxrate") + 1] == "1200k"
+    assert shot.encoder("nvenc")[3] == "p4" and "-maxrate" not in shot.encoder("veryfast")
+
+
 def test_no_video_goes_round_for_good_when_the_length_is_unknown():
     L = card.Layout(1196, 1400, {}, [], [cell(128, 136, 1036, 584, master=True), cell(128, 760, 1036, 584)])
     argv = shot.command(a_shot(L, 0))
@@ -154,68 +166,92 @@ def test_the_frame_rate_is_the_videos_own_up_to_30():
 
 # ------------------------------------------------------- fitting the wait ---
 
-def wide(seconds: float = 0) -> card.Layout:
-    """A 16:9 video under a line of text: about a megapixel at 2x."""
-    return card.Layout(1196, 832, {}, [], [cell(128, 136, 1036, 584, master=True, duration=seconds)])
+W, H = 1196, 832     # a 16:9 video under a line of text: about a megapixel at 2x
+MP = W * H / 1e6
 
 
 def test_a_short_video_is_drawn_whole_with_the_slower_preset():
-    assert embed._fit(wide(), 20) == (1.0, embed.PRESET, Fraction(30))
-    assert embed._fit(wide(), 0) == (1.0, embed.PRESET, Fraction(30))
+    assert embed._fit(W, H, 20) == (1.0, embed.PRESET, Fraction(30))
+    assert embed._fit(W, H, 0) == (1.0, embed.PRESET, Fraction(30))
+    assert embed._fit(W, H, 20, gpu=True) == (1.0, "nvenc", Fraction(30)) and embed._fit(W, H, 0, gpu=True)[1] == "nvenc"
 
 
 def test_a_longer_one_is_drawn_whole_with_the_quick_settings():
     budget = embed.RENDER_RATE * embed.RENDER_SECONDS
     # just past what the slower preset fits, and just inside what the quick ones do
-    megapixels = 1196 * 832 / 1e6
-    over = budget * embed.SLOWER / (megapixels * 30) + 1
-    assert embed._fit(wide(), over) == (1.0, "quick", Fraction(30))
-    k, preset, _ = embed._fit(wide(), budget / (megapixels * 30) - 1)
-    assert (k, preset) == (1.0, "quick")
+    over = budget * embed.SLOWER / (MP * 30) + 1
+    assert embed._fit(W, H, over) == (1.0, "quick", Fraction(30))
+    assert embed._fit(W, H, budget / (MP * 30) - 1)[:2] == (1.0, "quick")
+    budget = embed.GPU_RATE * embed.RENDER_SECONDS
+    assert embed._fit(W, H, budget * embed.NV_SLOWER / (MP * 30) + 1, gpu=True) == (1.0, "nvenc-quick", Fraction(30))
 
 
-def test_past_that_it_is_drawn_smaller_and_never_under_1x():
-    k, preset, rate = embed._fit(wide(), 140)
-    assert embed.MIN_SCALE < k < 1 and preset == "quick" and rate == 30
+def test_past_that_it_is_drawn_a_little_smaller():
+    k, preset, rate = embed._fit(W, H, 110)
+    assert embed.FAST_SCALE <= k < 1 and preset == "quick" and rate == 30
     # the work left is the budget
-    assert 1196 * 832 / 1e6 * k * k * 140 * 30 == pytest.approx(embed.RENDER_RATE * embed.RENDER_SECONDS)
-    assert embed._fit(wide(), 600, Fraction(20)) == (embed.MIN_SCALE, "quick", Fraction(20))
+    assert MP * k * k * 110 * 30 == pytest.approx(embed.RENDER_RATE * embed.RENDER_SECONDS)
 
 
-def test_a_video_too_long_for_1x_keeps_every_other_frame():
-    k, _, rate = embed._fit(wide(), 600)
-    assert rate == 15 and embed.MIN_SCALE < k < 1
-    assert 1196 * 832 / 1e6 * k * k * 600 * 15 == pytest.approx(embed.RENDER_RATE * embed.RENDER_SECONDS)
-    # one already slow keeps its frames
-    assert embed._fit(wide(), 600, Fraction(20))[2] == 20
+def test_a_video_too_long_to_compose_in_time_is_a_long_one():
+    last = embed.RENDER_RATE * embed.RENDER_SECONDS / (MP * embed.FAST_SCALE ** 2 * 30)
+    assert embed._fit(W, H, last - 1) is not None and embed._fit(W, H, last + 1) is None
+    assert embed._fit(W, H, 600) is None and embed._fit(W, H, 600, gpu=True) is None
+    # fewer frames a second take it further
+    assert embed._fit(W, H, last + 20, Fraction(24)) is not None
 
 
-def test_fewer_frames_a_second_leave_more_for_each():
-    assert embed._fit(wide(), 140, Fraction(24))[0] > embed._fit(wide(), 140, Fraction(30))[0]
+def test_the_card_draws_a_video_whole_or_calls_it_long():
+    last = embed.GPU_RATE * embed.RENDER_SECONDS / (MP * 30)
+    assert embed._fit(W, H, last - 1, gpu=True) == (1.0, "nvenc-quick", Fraction(30))
+    assert embed._fit(W, H, last + 1, gpu=True) is None
+
+
+def test_so_is_one_whose_share_of_the_file_is_too_few_bits(monkeypatch):
+    monkeypatch.setattr(embed, "_rate", {"cpu": 1e6, "gpu": 1e6})    # time is no object
+    fair = embed.TARGET_MB * 8000 / (embed.FAIR_KBPS * MP + 96)
+    assert embed._fit(W, H, fair - 5) is not None and embed._fit(W, H, fair + 5) is None
+    # a smaller canvas needs fewer
+    assert embed._fit(W // 2, H // 2, fair + 5) is not None
+
+
+def test_a_compose_that_must_be_quick_always_gets_an_answer():
+    assert embed._fit(W, H, 600, must=True) == (embed.MIN_SCALE, "quick", Fraction(30))
+    k, preset, _ = embed._fit(W, H, 200, must=True)
+    assert embed.MIN_SCALE < k < embed.FAST_SCALE and preset == "quick"
+    assert embed._fit(W, H, 600, gpu=True, must=True)[1] == "nvenc-quick"
 
 
 def test_composes_already_running_share_the_node():
-    alone, shared = embed._fit(wide(), 140)[0], embed._fit(wide(), 140, others=1)[0]
-    assert shared < alone
-    assert embed._fit(wide(), 45)[1] == embed.PRESET and embed._fit(wide(), 45, others=2)[1] == "quick"
+    assert embed._fit(W, H, 110, others=1) is None and embed._fit(W, H, 110, others=1, must=True)[0] < embed._fit(W, H, 110)[0]
+    assert embed._fit(W, H, 45)[1] == embed.PRESET and embed._fit(W, H, 45, others=2)[1] == "quick"
 
 
-def test_the_rate_follows_the_last_renders_within_bounds(monkeypatch):
+def test_the_rate_follows_the_last_renders_within_bounds():
     embed._learn(900, "quick", 5)
-    assert embed.RENDER_RATE < embed._rate < 900
+    assert embed.RENDER_RATE < embed._rate["cpu"] < 900 and embed._rate["gpu"] == embed.GPU_RATE
     for _ in range(20):
         embed._learn(5000, "quick", 5)
-    assert embed._rate == embed.RENDER_RATE * embed.RATE_SPAN[1]
+    assert embed._rate["cpu"] == embed.RENDER_RATE * embed.RATE_SPAN[1]
     for _ in range(20):
         embed._learn(10, "quick", 5)
-    assert embed._rate == embed.RENDER_RATE * embed.RATE_SPAN[0]
+    assert embed._rate["cpu"] == embed.RENDER_RATE * embed.RATE_SPAN[0]
     # a short compose is mostly ffmpeg starting: it says nothing
-    monkeypatch.setattr(embed, "_rate", embed.RENDER_RATE)
+    embed._rate["cpu"] = embed.RENDER_RATE
     embed._learn(50, "quick", 1.2)
-    assert embed._rate == embed.RENDER_RATE
+    assert embed._rate["cpu"] == embed.RENDER_RATE
     # the slower preset counts as the quick settings would have run
     embed._learn(embed.RENDER_RATE * embed.SLOWER, embed.PRESET, 5)
-    assert embed._rate == pytest.approx(embed.RENDER_RATE)
+    assert embed._rate["cpu"] == pytest.approx(embed.RENDER_RATE)
+
+
+def test_the_card_has_a_rate_of_its_own():
+    embed._learn(1000, "nvenc-quick", 5)
+    assert embed.GPU_RATE < embed._rate["gpu"] < 1000 and embed._rate["cpu"] == embed.RENDER_RATE
+    # its slower preset is taken as it ran
+    embed._rate["gpu"] = embed.GPU_RATE
+    embed._learn(embed.GPU_RATE, "nvenc", 5)
+    assert embed._rate["gpu"] == pytest.approx(embed.GPU_RATE)
 
 
 def test_the_bitrate_keeps_the_file_near_the_target():
@@ -227,6 +263,20 @@ def test_the_bitrate_keeps_the_file_near_the_target():
     # the sound takes less of a long video's bits
     assert [embed._rates(d)[1] for d in (60, 146, 300, 500)] == [128, 96, 64, 48]
     assert embed._rates(600)[0] == embed.MIN_KBPS
+    # a long render's file is bigger
+    video, audio = embed._rates(600, embed.LONG_MB)
+    assert (video + audio) * 600 / 8000 == pytest.approx(embed.LONG_MB, abs=0.1)
+
+
+def test_the_card_is_used_when_it_is_there_and_has_a_session_free(monkeypatch):
+    assert not embed._gpu()
+    monkeypatch.setattr(embed, "NVENC", "1")
+    assert embed._gpu()
+    monkeypatch.setattr(embed, "_gpu_using", embed.GPU_RENDERS)
+    assert not embed._gpu()
+    monkeypatch.setattr(embed, "_gpu_using", 0)
+    monkeypatch.setattr(embed, "_gpu_off_until", embed.time.monotonic() + 30)       # it refused a moment ago
+    assert not embed._gpu()
 
 
 # ---------------------------------------------------------------- the card ---
