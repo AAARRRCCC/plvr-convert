@@ -353,14 +353,19 @@ def cached(key: str) -> dict | None:
 
 
 def _extract(url: str) -> dict:
+    from . import insta
     with yt_dlp.YoutubeDL(ydl_opts()) as ydl:
+        ig = insta.attach(ydl) if insta.is_post(url) else None
         try:
             info = ydl.extract_info(url, download=False)
         except yt_dlp.utils.DownloadError as e:
             raise ResolveError(_friendly(str(e))) from None
     if not info:
         raise ResolveError("nothing found at that link")
-    return ydl.sanitize_info(info)
+    info = ydl.sanitize_info(info)
+    if ig and ig.product:
+        info["photo_post"] = insta.post(ig.product)
+    return info
 
 
 def _friendly(msg: str) -> str:
@@ -408,7 +413,7 @@ def entries(info: dict) -> list[dict]:
     """The single item, or the items of a small collection (a carousel, a thread)."""
     if info.get("_type") == "playlist":
         return [e for e in (info.get("entries") or []) if e and (e.get("formats") or e.get("url"))][:MAX_PICKER]
-    return [info]
+    return [info] if info.get("formats") or info.get("url") else []   # an Instagram photo reads as an item without either
 
 
 def pick(info: dict, item: int | None) -> dict:

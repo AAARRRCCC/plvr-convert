@@ -855,7 +855,7 @@ body.dropping .drop{display:grid}
 
   /* ---- photos: tap the ones you want, get them in one zip (or one file if it's one) ---- */
   function showPhotos(g){
-    const n = g.photos.length, meta = {title: g.title, extractor: 'twitter'}, picked = new Set();
+    const n = g.photos.length, meta = {title: g.title, extractor: g.extractor || 'twitter'}, picked = new Set();
     let last = null;
     $('#t-result').textContent = n === 1 ? '1 photo' : n + ' photos';
     result.innerHTML = `

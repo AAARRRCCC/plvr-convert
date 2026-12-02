@@ -1,7 +1,7 @@
 """convert.plvr.net: a self-hosted video downloader and remuxer.
 
 POST /api/resolve   {url, mode?}                 -> the media at that link (mode "shot": the post itself;
-                                                   mode "photos", or an x.com post of only photos: each photo)
+                                                   mode "photos", or an x.com or Instagram post of only photos: each photo)
 POST /api/prepare   {url, item?, options}       -> a signed download link
                     {url, photos, options}      -> photos of a post (a list of indexes, or "all"): one as itself, more as a zip
 GET  /api/download/<name>?t=<token>             -> the file, streamed
@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import plan as planning
 from . import resolve as rs
-from . import photos, shot, stream, tokens, tunnel, tweet
+from . import insta, photos, shot, stream, tokens, tunnel, tweet
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(name)s %(message)s")
 log = logging.getLogger("convert")
@@ -127,6 +127,8 @@ async def api_resolve(req: Request):
         log.exception("resolve failed")
         return err("something broke reading that link", 500)
     es = rs.entries(info)
+    if not es and (pp := info.get("photo_post")) and pp["photos"]:
+        return {"key": key, "photos": photos.describe(pp)}
     if not es:
         return err("nothing downloadable at that link", 422)
     if len(es) == 1:
@@ -150,18 +152,27 @@ async def _resolve_post(url: str, options) -> JSONResponse | dict:
     return {"key": rs.cache_key(url), "media": shot.describe(post)}
 
 
+async def _post_photos(url: str) -> dict | None:
+    """The photos of the x.com or Instagram post at `url`; None for any other link."""
+    if tid := tweet.status_id(url):
+        return await photos.post(tid)
+    if insta.is_post(url):
+        _key, info = await rs.resolve(url)
+        return info.get("photo_post") or {"photos": []}
+    return None
+
+
 async def _resolve_photos(url: str) -> JSONResponse | dict:
     """Every photo of the post, whatever else it has."""
-    tid = tweet.status_id(url)
-    if not tid:
-        return err("photos work for x.com and twitter.com post links", 422)
     try:
-        p = await photos.post(tid)
+        p = await _post_photos(url)
     except rs.ResolveError as e:
         return err(str(e), 422)
     except Exception:
-        log.exception("photos %s", tid)
+        log.exception("photos %s", url)
         return err("something broke reading that post", 500)
+    if p is None:
+        return err("photos work for x.com, twitter.com and instagram post links", 422)
     if not p["photos"]:
         return err("that post has no photos", 422)
     return {"key": rs.cache_key(url), "photos": photos.describe(p)}
@@ -184,8 +195,7 @@ async def _photo_post(tid: str) -> dict | None:
 async def _photos_for(url: str, which) -> tuple[dict, list[int]]:
     """The post and the photos asked for ("all", or a list of indexes), as
     indexes in the post's order."""
-    tid = tweet.status_id(url)
-    p = await photos.post(tid) if tid else None
+    p = await _post_photos(url)
     if not p or not p["photos"]:
         raise rs.ResolveError("there are no photos at that link")
     n = len(p["photos"])

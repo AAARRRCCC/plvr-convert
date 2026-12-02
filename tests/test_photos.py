@@ -13,7 +13,7 @@ import zipfile
 
 import pytest
 
-from app import photos
+from app import insta, photos
 from app import plan as planning
 from app import resolve as rs
 
@@ -105,3 +105,69 @@ def test_a_few_picked_keep_their_numbers(monkeypatch):
     z = zipfile.ZipFile(io.BytesIO(_run([1, 4, 9])))
     assert z.testzip() is None
     assert [n[-6:] for n in z.namelist()] == ["02.jpg", "05.jpg", "10.jpg"]
+
+
+# ------------------------------------------------------------- instagram ---
+
+def _cands(name, sides):
+    base = f"https://instagram.fxyz1-1.fna.fbcdn.net/v/t51/{name}.webp?_nc_cat=1&oh=sig"
+    return [{"url": base}] + [{"url": base.replace("?", f"?stp=dst-webp_s{s}x{s}&")} for s in sides]
+
+
+IG = {"code": "DgCzCU_ztdn", "taken_at": 1795350228, "media_type": 8,
+      "user": {"username": "someone", "full_name": "Some One"}, "caption": {"text": "a frog shirt"},
+      "carousel_media": [
+          {"media_type": 1, "original_width": 1440, "original_height": 1800, "image_versions2": {"candidates": _cands("a", [1080, 640, 320, 150])}},
+          {"media_type": 2, "video_versions": [{"url": "https://instagram.fxyz1-1.fna.fbcdn.net/v.mp4"}], "image_versions2": {"candidates": _cands("v", [640])}},
+          {"media_type": 1, "original_width": 1080, "original_height": 1080, "image_versions2": {"candidates": _cands("b", [150, 720])}},
+      ]}
+
+
+def test_instagram_post_lists_its_photos_at_original_size():
+    p = insta.post(IG)
+    assert (p["site"], p["id"], p["handle"], p["title"], p["videos"]) == ("instagram", "DgCzCU_ztdn", "someone", "a frog shirt", 1)
+    assert [(ph["w"], ph["h"]) for ph in p["photos"]] == [(1440, 1800), (1080, 1080)]
+    assert all("stp=" not in ph["url"] for ph in p["photos"])          # the original, no size asked for
+    assert "s320x320" in p["photos"][0]["thumb"] and "s720x720" in p["photos"][1]["thumb"]
+    d = photos.describe(p)
+    assert d["extractor"] == "instagram" and d["photos"][0]["thumbnail"] == p["photos"][0]["thumb"]
+    assert photos.filename(p, planning.normalize({"name": "pretty"}), [1]) == "a frog shirt (photo 02).webp"
+
+
+def test_one_photo_post():
+    one = {k: v for k, v in IG.items() if k != "carousel_media"} | IG["carousel_media"][0] | {"media_type": 1}
+    p = insta.post(one)
+    assert len(p["photos"]) == 1 and p["videos"] == 0
+
+
+def test_instagram_links():
+    assert insta.is_post("https://www.instagram.com/p/DgCzCU_ztdn/?jplx=YWYx")
+    assert insta.is_post("https://instagram.com/someone/reel/Cop84x6u7CP/")
+    assert not insta.is_post("https://www.instagram.com/someone/")
+
+
+def test_a_photo_item_is_not_media():
+    assert rs.entries({"id": "x", "formats": [], "thumbnails": [{"url": "https://a/b.jpg"}]}) == []
+
+
+def test_instagram_image_hosts_only():
+    with pytest.raises(rs.ResolveError):
+        asyncio.run(photos.fetch("https://instagram.evil.example/v/a.webp"))
+    with pytest.raises(rs.ResolveError):
+        asyncio.run(photos.fetch("http://instagram.fxyz1-1.fna.fbcdn.net/v/a.webp"))
+
+
+def test_instagram_photo_post_resolves_as_photos(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import main
+
+    async def fake_resolve(url):
+        return "k", {"id": "DgCzCU_ztdn", "formats": [], "photo_post": insta.post(IG)}
+
+    monkeypatch.setattr(rs, "resolve", fake_resolve)
+    client = TestClient(main.app)
+    url = "https://www.instagram.com/p/DgCzCU_ztdn/"
+    body = client.post("/api/resolve", json={"url": url}).json()
+    assert len(body["photos"]["photos"]) == 2
+    pr = client.post("/api/prepare", json={"url": url, "photos": [0], "options": {"name": "pretty"}}).json()
+    assert pr["filename"] == "a frog shirt (photo 01).webp" and pr["label"] == "photo 1 of 2 · 1440x1800"

@@ -1,7 +1,8 @@
-"""The photos of an x.com post, one at a time or all of them in one zip.
+"""The photos of an x.com or Instagram post, one at a time or all of them in one zip.
 
-yt-dlp reads only a post's videos, so a post of photos is read from fxtwitter,
-which lists every one at its original size. A zip is streamed as it is built:
+yt-dlp reads only a post's videos, so an x.com post of photos is read from
+fxtwitter, which lists every one at its original size; an Instagram post's
+come from the post yt-dlp read on the way (insta.py). A zip is streamed as it is built:
 each photo is read whole (they are a few MB at most), then sent as a stored
 entry with its CRC and size in its own header, so any unzipper can read it.
 """
@@ -17,6 +18,7 @@ from typing import AsyncIterator
 from urllib.parse import urlparse
 
 import httpx
+from yt_dlp.utils.networking import std_headers
 
 from . import plan as planning
 from . import resolve as rs
@@ -29,6 +31,7 @@ PHOTO_MAX = 40 << 20
 AHEAD = 4          # photos read at once, the one being sent among them
 TRIES = 3
 HOST = "pbs.twimg.com"
+IG_HOSTS = (".cdninstagram.com", ".fbcdn.net")
 EXTS = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp", "gif": "image/gif"}
 
 
@@ -51,6 +54,7 @@ async def post(tid: str) -> dict:
     a = raw.get("author") or {}
     text = "".join(s["text"] for s in tweet._spans(raw)).strip()
     out = {
+        "site": "twitter",
         "id": str(raw.get("id") or tid),
         "handle": a.get("screen_name") or "",
         "name": a.get("name") or a.get("screen_name") or "",
@@ -67,9 +71,9 @@ async def post(tid: str) -> dict:
 def describe(p: dict) -> dict:
     """What the page shows: the post and a thumbnail of each photo."""
     return {
-        "title": p["title"], "uploader": f"{p['name']} @{p['handle']}", "url": p["url"], "extractor": "twitter",
-        "photos": [{"index": i, "thumbnail": ph["url"].replace("name=orig", "name=small"), "large": ph["url"].replace("name=orig", "name=large"),
-                    "w": ph["w"], "h": ph["h"]}
+        "title": p["title"], "uploader": f"{p['name']} @{p['handle']}", "url": p["url"], "extractor": p.get("site", "twitter"),
+        "photos": [{"index": i, "thumbnail": ph.get("thumb") or ph["url"].replace("name=orig", "name=small"),
+                    "large": ph.get("large") or ph["url"].replace("name=orig", "name=large"), "w": ph["w"], "h": ph["h"]}
                    for i, ph in enumerate(p["photos"])],
     }
 
@@ -80,7 +84,7 @@ def _ext(url: str) -> str:
 
 
 def _info(p: dict) -> dict:
-    return {"title": p["title"], "id": p["id"], "extractor_key": "twitter"}
+    return {"title": p["title"], "id": p["id"], "extractor_key": p.get("site", "twitter")}
 
 
 def filename(p: dict, o: dict, sel: list[int]) -> str:
@@ -103,22 +107,32 @@ def member(p: dict, index: int) -> str:
     return f"{p['handle'] or 'x'}_{p['id']}_{index + 1:02}.{_ext(p['photos'][index]['url'])}"
 
 
+def _source(url: str) -> tuple[str, dict[str, str]]:
+    """The site a photo url is from, and the headers its image host wants;
+    a url on any other host is refused."""
+    u = urlparse(url)
+    host = (u.hostname or "").lower()
+    if u.scheme == "https" and host == HOST:
+        return "x.com", {"User-Agent": tweet.UA}
+    if u.scheme == "https" and host.endswith(IG_HOSTS):
+        return "instagram", {"User-Agent": std_headers["User-Agent"], "Referer": "https://www.instagram.com/"}
+    raise rs.ResolveError("that isn't a photo from x.com or instagram")
+
+
 async def fetch(url: str) -> bytes:
     """A photo's bytes, read up to PHOTO_MAX and no further."""
-    u = urlparse(url)
-    if u.scheme != "https" or u.hostname != HOST:
-        raise rs.ResolveError("that isn't an x.com photo")
-    err = "x.com didn't send the photo"
+    site, headers = _source(url)
+    err = f"{site} didn't send the photo"
     for n in range(TRIES):
         try:
-            req = tunnel.client().build_request("GET", url, headers={"User-Agent": tweet.UA, "Accept-Encoding": "identity"})
+            req = tunnel.client().build_request("GET", url, headers={**headers, "Accept-Encoding": "identity"})
             resp = await tunnel.client().send(req, stream=True)
             try:
                 size = resp.headers.get("content-length", "")
                 if resp.status_code == 404:
                     raise rs.ResolveError("a photo in that post is gone")
                 if resp.status_code >= 400:
-                    err = f"x.com refused a photo ({resp.status_code})"
+                    err = f"{site} refused a photo ({resp.status_code})"
                 elif size.isdigit() and int(size) > PHOTO_MAX:
                     raise rs.ResolveError("a photo in that post is too big")
                 else:
@@ -131,7 +145,7 @@ async def fetch(url: str) -> bytes:
             finally:
                 await resp.aclose()
         except httpx.HTTPError as e:
-            err = "x.com didn't send the photo"
+            err = f"{site} didn't send the photo"
             log.info("photo %s try %d: %s", url[-30:], n + 1, type(e).__name__)
         await asyncio.sleep(0.4 * (n + 1))
     raise rs.ResolveError(err)
