@@ -110,11 +110,12 @@ MAX_RENDER = float(os.environ.get("MAX_RENDER", shot.MAX_DURATION))  # seconds: 
 # How fast ffmpeg composes with the quick settings, in megapixel-frames a
 # second (canvas pixels times frames), before any render has been timed:
 # k3s-gpu's i7-10700K ran 460-670 on two long posts with x264, and 670-1000
-# with the RTX 3070 encoding. From then on the rate is the one the last
-# renders ran at (_learn), kept within RATE_SPAN of this, so a busy node
-# draws smaller instead of running past Discord's wait.
+# with the RTX 3070 encoding, but 350-390 with it while another job had six
+# of the cores. From then on the rate is the one the last renders ran at
+# (_learn), kept within RATE_SPAN of this, so on a busy node fewer videos
+# count as short enough, instead of running past Discord's wait.
 RENDER_RATE = float(os.environ.get("RENDER_RATE", 450))
-GPU_RATE = float(os.environ.get("GPU_RATE", 650))
+GPU_RATE = float(os.environ.get("GPU_RATE", 550))
 RATE_SPAN = (0.6, 1.4)
 # seconds a compose is fitted to: Discord's ten, less reading the post,
 # drawing the card and sending the last of the file
@@ -632,16 +633,19 @@ def _fit(w: int, h: int, dur: float, rate: Fraction = Fraction(shot.FPS), others
 
 def _learn(did: float, preset: str, took: float) -> None:
     """Take a compose that ran alone into the rate the next is fitted to. A
-    short one is mostly ffmpeg starting, and says little. The card's slower
-    preset is taken as it ran: it is only slower where the encoder, not the
-    scaling, sets the pace, so its rate never promises too much."""
+    short one is mostly ffmpeg starting, and says little. One that ran
+    slower than the rate counts for twice as much as one that ran faster:
+    fitted to too high a rate, the next runs past Discord's wait. The card's
+    slower preset is taken as it ran: it is only slower where the encoder,
+    not the scaling, sets the pace, so its rate never promises too much."""
     if took < 2 or not did:
         return
     kind = "gpu" if preset in shot.NVENC else "cpu"
     base = GPU_RATE if kind == "gpu" else RENDER_RATE
     quick = did if preset in ("quick", *shot.NVENC) else did / SLOWER
     lo, hi = (base * x for x in RATE_SPAN)
-    _rate[kind] = max(lo, min(hi, 0.7 * _rate[kind] + 0.3 * quick))
+    w = 0.6 if quick < _rate[kind] else 0.3
+    _rate[kind] = max(lo, min(hi, (1 - w) * _rate[kind] + w * quick))
 
 
 def _rates(dur: float, mb: float = TARGET_MB) -> tuple[int, int]:

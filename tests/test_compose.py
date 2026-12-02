@@ -245,6 +245,14 @@ def test_the_rate_follows_the_last_renders_within_bounds():
     assert embed._rate["cpu"] == pytest.approx(embed.RENDER_RATE)
 
 
+def test_a_slow_compose_moves_the_rate_more_than_a_fast_one():
+    embed._learn(embed.RENDER_RATE + 100, "quick", 5)
+    up = embed._rate["cpu"] - embed.RENDER_RATE
+    embed._rate["cpu"] = embed.RENDER_RATE
+    embed._learn(embed.RENDER_RATE - 100, "quick", 5)
+    assert embed.RENDER_RATE - embed._rate["cpu"] == pytest.approx(2 * up)
+
+
 def test_the_card_has_a_rate_of_its_own():
     embed._learn(1000, "nvenc-quick", 5)
     assert embed.GPU_RATE < embed._rate["gpu"] < 1000 and embed._rate["cpu"] == embed.RENDER_RATE
