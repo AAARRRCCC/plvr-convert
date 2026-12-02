@@ -12,7 +12,8 @@ import math
 import os
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import AsyncIterator
 
 from . import card, tweet
@@ -28,11 +29,16 @@ FPS = 30
 # how far a video's file may be stretched before a bigger one is read: a long
 # video's cell at 0.63 of 2x is 750x422, which 640x360 fills at 1.17
 SLACK = 1.25
-# ffmpeg runs a filter graph on one thread unless told otherwise, and the
-# scale, pad and overlays were most of a long video's compose: 4 took a 95s
-# post from ~7.7s to ~5.6s on k3s-gpu, and more threads did no better
+# ffmpeg runs a filter graph on one thread unless told otherwise, and scaling
+# each video to its cell is most of the graph's work: 4 took a 96s post's
+# graph from 2.2s to 1.3s, and more did no better beside the encoder
 FILTER_THREADS = int(os.environ.get("FILTER_THREADS", 4))
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
+# x264 presets by name, and "quick": ultrafast with its two cheapest tools
+# back on, CABAC and the deblocking filter. On two long posts at 300-400
+# kbit/s it scored within a point of superfast (VMAF 77.9 to 78.0, 92.4 to
+# 92.8) in three quarters of the time; ultrafast as it comes scored 2-3 lower
+QUICK = ["-preset", "ultrafast", "-coder", "cabac", "-deblock", "0:0"]
 
 
 @dataclass
@@ -42,6 +48,7 @@ class Shot:
     plan: Plan
     start: float = 0.0   # where the lead video is read from
     loops: int = 0       # extra plays of the lead video, -1 for no end
+    fps: Fraction = field(default_factory=lambda: Fraction(FPS))   # frames a second of the mp4
 
     @property
     def cells(self):
@@ -116,8 +123,8 @@ def _probe(item: dict) -> float:
 def scaled(L: card.Layout, k: float) -> card.Layout:
     """The canvas and its video cells at k of their size, for an mp4 drawn
     smaller than the png. Geometry only: the card is drawn from the full
-    layout with card.render's size. Each cell grows to whole even pixels, so
-    the card on top still covers its edges."""
+    layout and scaled down (card.png's size). Each cell grows to whole even
+    pixels, so its video still fills the hole left for it at this size."""
     if k >= 1:
         return L
     cells = []
@@ -145,53 +152,157 @@ def _fmt(item: dict) -> Fmt:
                height=item.get("h") or 0, width=item.get("w") or 0, fps=0, tbr=0, abr=0, size=0, hdr=False, lang_pref=0, lang=None)
 
 
-def _graph(L: card.Layout) -> tuple[list[str], str, int]:
-    """The ffmpeg filter graph: each video scaled into its cell over a black
-    canvas, the card on top. Returns (filter parts, output label, master index)."""
-    parts = [f"color=c=black:s={L.width}x{L.height}:r={FPS}[bg]"]
-    prev = "bg"
-    master_idx = 1
-    for i, c in enumerate(L.cells):
-        n = i + 1
-        w, h = c.w - c.w % 2, c.h - c.h % 2
+def _even(c: card.Cell, W: int, H: int) -> tuple[int, int, int, int]:
+    """A cell's rectangle (x, y, w, h) grown to even edges: yuv420p keeps one
+    colour sample for every 2x2 pixels, so a piece of the frame starts and
+    ends on an even one."""
+    x, y = c.x - c.x % 2, c.y - c.y % 2
+    x1, y1 = min(W, c.x + c.w + (c.x + c.w) % 2), min(H, c.y + c.h + (c.y + c.h) % 2)
+    return x, y, x1 - x, y1 - y
+
+
+def _around(W: int, H: int, rects: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    """The canvas outside `rects`, as rectangles: a row between every top and
+    bottom edge, cut where a rect crosses it, and rows cut alike joined."""
+    ys = sorted({0, H, *(v for _, y, _, h in rects for v in (y, y + h) if 0 < v < H)})
+    rows: list[tuple[int, int, list[tuple[int, int]]]] = []
+    for y0, y1 in zip(ys, ys[1:]):
+        spans, at = [], 0
+        for a, b in sorted((x, x + w) for x, y, w, h in rects if y <= y0 and y + h >= y1):
+            if a > at:
+                spans.append((at, a))
+            at = max(at, b)
+        if at < W:
+            spans.append((at, W))
+        if rows and rows[-1][2] == spans:
+            rows[-1] = (rows[-1][0], y1, spans)
+        else:
+            rows.append((y0, y1, spans))
+    return [(a, y0, b - a, y1 - y0) for y0, y1, spans in rows for a, b in spans]
+
+
+def _corner_rows(c: card.Cell, h: int) -> list[tuple[int, int]]:
+    """The rows of a cell h tall that the card's rounded corners reach into,
+    as (first row, how many): with a little over the radius, for a card
+    drawn smaller, whose edge is a pixel or two soft."""
+    top, bottom = c.corners[0] or c.corners[1], c.corners[2] or c.corners[3]
+    if not c.radius or not (top or bottom):
+        return []
+    r = c.radius + 2 + c.radius % 2
+    if h <= 2 * r:
+        return [(0, h)]
+    return [(0, r)] * top + [(h - r, r)] * bottom
+
+
+def _graph(L: card.Layout, fps: Fraction = Fraction(FPS)) -> tuple[list[str], str, int]:
+    """The ffmpeg filter graph. Only the videos change from frame to frame,
+    so the frame is put together from pieces, side by side, with nothing
+    blended but the cells' rounded corners: the card around the cells is cut
+    into rectangles once, each video is scaled to its cell and gets the rows
+    of the card that hold its corners laid over it, and xstack copies every
+    piece to its place. The videos are inputs 0 on, the card the one after
+    them. Returns (filter parts, output label, master index)."""
+    W, H = L.width, L.height
+    rects = [_even(c, W, H) for c in L.cells]
+    still = _around(W, H, rects)
+    rows = [_corner_rows(c, r[3]) for c, r in zip(L.cells, rects)]
+    cuts = len(still) + sum(len(r) for r in rows)
+    parts = []
+    if cuts:
+        parts.append(f"[{len(L.cells)}:v]" + (f"split={cuts}" if cuts > 1 else "null") + "".join(f"[c{i}]" for i in range(cuts)))
+    pieces = []
+    for i, (x, y, w, h) in enumerate(still):
+        parts.append(f"[c{i}]crop={w}:{h}:{x}:{y}:exact=1,format=yuv420p[s{i}]")
+        pieces.append((f"s{i}", x, y))
+    cut = len(still)
+    master = 0
+    for n, (c, (x, y, w, h)) in enumerate(zip(L.cells, rects)):
         if c.fit == "cover":
             sc = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
         else:
-            sc = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
-        parts.append(f"[{n}:v]{sc},setsar=1,fps={FPS}[v{n}]")
-        # the lead video's end is the render's end; any other stops where it is
-        parts.append(f"[{prev}][v{n}]overlay={c.x}:{c.y}:eof_action={'endall' if c.master else 'pass'}[b{n}]")
-        prev = f"b{n}"
+            sc = f"scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
+        # fps first: a 60fps video is scaled one frame in two
+        parts.append(f"[{n}:v]fps={fps},{sc},setsar=1,format=yuv420p[v{n}]")
+        last = f"v{n}"
+        for j, (top, tall) in enumerate(rows[n]):
+            parts.append(f"[c{cut}]crop={w}:{tall}:{x}:{y + top}:exact=1[k{n}_{j}]")
+            parts.append(f"[{last}][k{n}_{j}]overlay=0:{top}:format=yuv420[v{n}_{j}]")
+            last = f"v{n}_{j}"
+            cut += 1
+        pieces.append((last, x, y))
         if c.master:
-            master_idx = n
-    parts.append(f"[{prev}][0:v]overlay=0:0:eof_action=repeat,format=yuv420p[out]")
-    return parts, "out", master_idx
+            master = n
+    if len(pieces) == 1:
+        parts.append(f"[{pieces[0][0]}]null[out]")
+    else:
+        parts.append("".join(f"[{p}]" for p, _, _ in pieces) + f"xstack=inputs={len(pieces)}:layout={'|'.join(f'{x}_{y}' for _, x, y in pieces)}[out]")
+    return parts, "out", master
 
 
-def command(shot: Shot, preset: str = "veryfast") -> list[str]:
-    """ffmpeg reading the card png on stdin and each video through the tunnel,
-    everything up to the output: the caller adds where it goes."""
+def frame_rate(num: int, den: int) -> Fraction:
+    """The mp4's frame rate for a lead video at num/den: its own up to FPS,
+    half of a faster one (60 to 30, 50 to 25), so every frame kept is one of
+    the video's and none is drawn twice; FPS when the rate makes no sense."""
+    if num <= 0 or den <= 0:
+        return Fraction(FPS)
+    r = Fraction(num, den)
+    while r > FPS * 1.1:
+        r /= 2
+    return min(r, Fraction(FPS)).limit_denominator(1001) if r >= 5 else Fraction(FPS)
+
+
+async def probe_rate(item: dict, w: int, h: int, fit: str, timeout: float = 2.0) -> Fraction:
+    """The frame rate to draw a video at, read from the file a cell w x h
+    reads; FPS if it can't be read in time."""
+    proc = None
+    try:
+        f = _fmt(dict(item, url=source(item, w, h, fit)))
+        assert_public(f.url)
+        proc = await asyncio.create_subprocess_exec(
+            FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", *PROTOCOLS, _urlfor(f),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        num, _, den = out.decode(errors="replace").strip().splitlines()[0].strip(",").partition("/")
+        return frame_rate(int(num), int(den or 1))
+    except (OSError, ValueError, IndexError, asyncio.TimeoutError, ResolveError) as e:
+        log.info("probe rate %s: %s", str(item.get("url"))[-40:], type(e).__name__)
+        return Fraction(FPS)
+    finally:
+        if proc and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+def command(shot: Shot, preset: str = "veryfast", audio: int = 160) -> list[str]:
+    """ffmpeg reading each video through the tunnel and then the card png on
+    stdin, everything up to the output: the caller adds where it goes. The
+    card is the last input, so ffmpeg opens the videos before it waits for
+    it. `preset` is one of x264's or "quick" (QUICK); `audio` is the sound's
+    bitrate, in kbit/s."""
     L, p = shot.layout, shot.plan
-    argv = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-filter_complex_threads", str(FILTER_THREADS),
-            "-f", "png_pipe", "-i", "pipe:0"]
+    dur = float(p.args[0]) if p.args else 0
+    argv = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-filter_complex_threads", str(FILTER_THREADS)]
     for c in L.cells:
         f = _fmt(dict(c.item, url=source(c.item, c.w, c.h, c.fit)))
         assert_public(f.url)
         if not c.master:
-            argv += ["-stream_loop", "-1"]
+            # the render ends at its length, or with no length known when
+            # every video has: one going round for good would never let it
+            if dur:
+                argv += ["-stream_loop", "-1"]
         else:
             if shot.loops:
                 argv += ["-stream_loop", str(shot.loops)]
             if shot.start:
                 argv += ["-ss", f"{shot.start:.3f}"]
         argv += PROTOCOLS + ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5", "-i", _urlfor(f)]
-    parts, out, master = _graph(L)
-    dur = float(p.args[0]) if p.args else 0
+    argv += ["-f", "png_pipe", "-i", "pipe:0"]
+    parts, out, master = _graph(L, shot.fps)
     argv += ["-filter_complex", ";".join(parts), "-map", f"[{out}]"]
     if not any(c.master and c.item.get("mute") for c in L.cells):
         argv += ["-map", f"{master}:a?"]
-    argv += ["-c:v", "libx264", "-preset", preset, "-crf", "21", "-profile:v", "high", "-level", "5.1", "-r", str(FPS),
-             "-c:a", "aac", "-b:a", "160k", "-shortest"]
+    argv += ["-c:v", "libx264", *(QUICK if preset == "quick" else ["-preset", preset]), "-crf", "21", "-profile:v", "high", "-level", "5.1",
+             "-r", str(shot.fps), "-c:a", "aac", "-b:a", f"{audio}k", "-shortest"]
     if dur:
         argv += ["-t", f"{dur:.3f}"]
     return argv

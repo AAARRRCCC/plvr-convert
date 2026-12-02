@@ -32,12 +32,16 @@ it renders, so it plays like an upload; other link-preview fetchers get Open
 Graph tags; a browser goes on to x.com. Run it with `uvicorn app.embed:app`.
 
 Every video is rendered, up to `MAX_RENDER` (10 min). Discord gives up about
-10s into reading a video, so a longer one is drawn on a smaller canvas, from
-the png's 2x down to 1x, until it fits `RENDER_BUDGET`, and each video is
-read from the smallest of its files that fills its cell (Mux's `medium.mp4`
-for a Substack upload). Each render logs its megapixel-frames per second, to
-tune the budget by. A render that still runs past Discord's wait is cut short
-in the preview.
+10s into reading a video, so a render is fitted to `RENDER_SECONDS` (6) of
+work at `RENDER_RATE` megapixel-frames a second, a figure each render corrects
+from its own time. A video that fits is drawn at the png's 2x with
+`X264_PRESET`. A longer one is drawn with x264's quickest settings, then on a
+smaller canvas, down to 1x, then at half its frame rate. The file aims at
+`TARGET_MB` (16), what the uplink carries in that wait, with a keyframe every
+10s so the bits go to the video and not to the card around it. Each video is
+read at its own frame rate, from the smallest of its files that fills its
+cell (Mux's `medium.mp4` for a Substack upload). A render that still runs
+past Discord's wait is cut short in the preview.
 
 Substack notes work the same way (`app/substack.py`) on the embed domain's
 `substack.` subdomain: put `substack.<embed domain>` in place of
@@ -77,7 +81,7 @@ Flags in the link change the render (`app/flags.py`). x.com's own `s=20`,
 
 e.g. `/<user>/status/<id>?s=20&v2=image` keeps a quoted video as a still.
 Env: `EMBED_DIR` (where renders are kept, default `/tmp/embed`), `RENDER_TTL`,
-`EMBED_MAX_MB`, `RENDERS`, `RENDER_QUEUE`, `MAX_RENDER`, `RENDER_BUDGET`, `X264_PRESET`,
+`EMBED_MAX_MB`, `RENDERS`, `RENDER_QUEUE`, `MAX_RENDER`, `RENDER_RATE`, `RENDER_SECONDS`, `X264_PRESET`,
 `TARGET_MB`, `PROFILE_TTL`, `PROFILE_POSTS`, `NOTE_TZ` (default `America/New_York`).
 
 ## Run it

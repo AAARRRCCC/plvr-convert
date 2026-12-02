@@ -1010,12 +1010,32 @@ def render(L: Layout, holes: bool = True, size: tuple[int, int] | None = None) -
     """Draw the layout as a png; with `holes`, every video cell is left
     transparent. With `size` it is drawn at full size and scaled down, so the
     text keeps its shapes."""
-    im = draw(L, holes)
+    return png(draw(L, holes), size)
+
+
+def png(im: Image.Image, size: tuple[int, int] | None = None, level: int = 6) -> bytes:
+    """A drawn card as a png, scaled to `size` if given. `level` is zlib's:
+    1 for a png that is only piped to ffmpeg, which reads it once."""
     if size and size != im.size:
         im = im.resize(size, Image.LANCZOS)
     out = io.BytesIO()
-    im.save(out, "PNG", optimize=False, compress_level=6)
+    im.save(out, "PNG", optimize=False, compress_level=level)
     return out.getvalue()
+
+
+def punched(im: Image.Image, L: Layout) -> Image.Image:
+    """A copy of a drawn card with every video cell cut out of it: what
+    draw(L, True) draws, from the card with its posters already drawn."""
+    im = im.copy()
+    _punch(im, L)
+    return im
+
+
+def _punch(im: Image.Image, L: Layout) -> None:
+    for c in L.cells:
+        hole = _mask(c.w, c.h, c.radius, c.corners)
+        clear = Image.new("RGBA", (c.w, c.h), (0, 0, 0, 0))
+        im.paste(clear, (c.x, c.y), hole)
 
 
 def draw(L: Layout, holes: bool = True) -> Image.Image:
@@ -1095,8 +1115,5 @@ def draw(L: Layout, holes: bool = True) -> Image.Image:
                         d.text((cx, base), a["s"], font=f, fill=a["color"], anchor="ls")
                         cx += a["w"] * S
     if holes:
-        for c in L.cells:
-            hole = _mask(c.w, c.h, c.radius, c.corners)
-            clear = Image.new("RGBA", (c.w, c.h), (0, 0, 0, 0))
-            im.paste(clear, (c.x, c.y), hole)
+        _punch(im, L)
     return im
