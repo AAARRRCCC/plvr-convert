@@ -1,4 +1,4 @@
-"""A video too long to send Discord in its wait: the notice it gets instead,
+"""A video too long to send Discord in its wait: the plain embed it gets instead,
 the render behind it, how long that is kept, and the card handing a compose
 back to x264. Nothing here runs ffmpeg or reaches a site.
 
@@ -64,28 +64,23 @@ def browse(test):
     asyncio.run(run())
 
 
-# -------------------------------------------------------------- the notice ---
+# --------------------------------------------------------- the plain embed ---
 
-def test_discord_gets_a_notice_while_a_long_video_renders_and_the_video_after(monkeypatch):
+def test_discord_gets_the_plain_embed_while_a_long_video_renders_and_the_video_after(monkeypatch):
     a_note(monkeypatch, 400)
     hold = held(monkeypatch)
 
     async def test(c):
         hold["go"] = asyncio.Event()
         r = await c.get(NOTE, headers={"User-Agent": DISCORDBOT})
-        assert r.status_code == 200 and "no-store" in r.headers["cache-control"]
-        assert 'og:title" content="This video is 6:40 long. It will be ready in about' in r.text
-        assert "Send the link again then" in r.text and "put ?again on the link" in r.text and "?start=1:00&amp;end=" in r.text
-        assert f'og:image" content="https://{HOST}/m/ss_5.png"' in r.text and "og:video" not in r.text
-        # its image is the poster, there long before the video is
-        r = await c.get("/m/ss_5.png")
-        assert r.status_code == 200 and r.content == b"poster"
+        assert r.status_code == 200 and "This video is" not in r.text
+        assert 'og:video" content="https://' in r.text and f"https://{HOST}/m/" not in r.text
         # sent again too soon, the same
         r = await c.get(NOTE, headers={"User-Agent": DISCORDBOT})
-        assert "This video is 6:40 long" in r.text
+        assert r.status_code == 200 and f"https://{HOST}/m/" not in r.text
         # every other chat app gets the tags it always did
         r = await c.get(NOTE, headers={"User-Agent": TELEGRAM})
-        assert f'og:video" content="https://{HOST}/m/ss_5.mp4"' in r.text and "This video is" not in r.text
+        assert f'og:video" content="https://{HOST}/m/ss_5.mp4"' in r.text
         hold["go"].set()
         meta = await embed._jobs["ss_5"]
         assert meta["long"] is True
@@ -135,22 +130,6 @@ def test_a_render_that_fails_before_it_knows_is_no_long_one(monkeypatch):
             await t
         assert await embed.is_long("ss_9", f) is False and not embed._verdicts and not embed._began
     browse(test)
-
-
-def test_the_notice_says_how_long_and_what_part_plays_at_once(monkeypatch):
-    m = {"id": "5", "query": "", "width": 1196, "height": 832}
-    said = lambda dur: embed._notice(httpx.Request("GET", f"https://{HOST}/x", headers={"host": HOST}), m, dur).body.decode()
-    # x264: about 0.75 of the quick rate, 5s for the rest
-    eta = embed._eta(1196, 832, 600)
-    assert eta == pytest.approx(5 + 1196 * 832 / 1e6 * 600 * 30 / (embed.RENDER_RATE * embed.LONG_SLOWER))
-    assert "It will be ready in about a minute" in said(600) and "10:00 long" in said(600)
-    assert "ready in about 30 seconds" in said(200)
-    part = embed._fits(1196, 832, 600)
-    assert embed._fit(1196, 832, part) is not None and embed._fit(1196, 832, part + 5) is None
-    assert f"up to {int(part // 10 * 10) // 60}:{int(part // 10 * 10) % 60:02d} long" in said(600)
-    # the card is quicker, and takes a longer part
-    monkeypatch.setattr(embed, "NVENC", "1")
-    assert embed._eta(1196, 832, 600) < eta and embed._fits(1196, 832, 600) > 60
 
 
 # ---------------------------------------------------------- how long it is kept ---

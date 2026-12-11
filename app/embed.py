@@ -25,10 +25,9 @@ of its files that fills its cell. The speed that is fitted
 to is the one the last renders ran at. The video is encoded by the node's
 NVIDIA card when there is one and it has a session free, else by x264.
 
-A video too long for that is not squeezed into it. Discord gets a page that
-says so (_notice): how long the render takes, to send the link again then,
-and the start and end flags for a part that plays at once. The render runs
-meanwhile at full size, to LONG_MB, which is what the uplink sends whole in
+A video too long for that is not squeezed into it. While it renders, Discord
+gets the plain embed (_plain): name, text and the site's own video file. The
+render runs meanwhile at full size, to LONG_MB, which is what the uplink sends whole in
 Discord's wait once the file is there, and is kept for LONG_TTL. A video
 longer than MAX_RENDER is not drawn: the post goes out as a plain embed,
 name, text and the site's own video file.
@@ -122,7 +121,7 @@ RATE_SPAN = (0.6, 1.4)
 RENDER_SECONDS = float(os.environ.get("RENDER_SECONDS", 6))
 # of the 2x canvas. A video that would have to be drawn smaller than
 # FAST_SCALE to be composed in time is a long one, rendered at full size
-# behind a notice. With the card encoding, any smaller is: there the time
+# while Discord gets the plain embed. With the card encoding, any smaller is: there the time
 # goes to decoding and scaling the video, which a smaller canvas barely
 # shortens. MIN_SCALE, a pixel per css pixel, is only for a compose that has
 # to be quick after all: its node got busy, or the card refused it
@@ -658,21 +657,6 @@ def _rates(dur: float, mb: float = TARGET_MB) -> tuple[int, int]:
     return int(min(MAXRATE_KBPS, max(MIN_KBPS, total - audio))), audio
 
 
-def _eta(w: int, h: int, dur: float) -> float:
-    """Seconds a long render of this video takes, about."""
-    rate = _rate["gpu"] * NV_SLOWER if _gpu() else _rate["cpu"] * LONG_SLOWER
-    return 5 + w * h / 1e6 * dur * shot.FPS / rate
-
-
-def _fits(w: int, h: int, dur: float) -> float:
-    """The longest part of this video, in seconds, that is composed at once
-    on a node with nothing else to compose."""
-    d = dur
-    while d > 10 and _fit(w, h, d, Fraction(shot.FPS), 0, _gpu()) is None:
-        d -= 5
-    return d
-
-
 async def _files(s: shot.Shot) -> None:
     """A note's uploaded video is a redirect to one of several files: ask
     which, so the render can read the smallest that fills its cell."""
@@ -1045,22 +1029,6 @@ def _card(req: Request, title: str, text: str, image: str | None = None, color: 
 </head><body></body></html>""", headers={"Cache-Control": "no-store"})
 
 
-def _clock(seconds: float) -> str:
-    return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
-
-
-def _notice(req: Request, m: dict, dur: float) -> HTMLResponse:
-    """What Discord shows for a video too long to send it in its wait: the
-    post's image, when the render is done, and how to take a part of it."""
-    eta = _eta(m["width"], m["height"], dur)
-    wait = f"{math.ceil(eta / 10) * 10} seconds" if eta <= 40 else "a minute" if eta <= 80 else f"{round(eta / 60)} minutes"
-    part = _fits(m["width"], m["height"], dur) // 10 * 10
-    log.info("notice for %s%s: %s long, ready in about %.0fs, a part up to %ds plays at once", m["id"], m["query"], _clock(dur), eta, part)
-    text = (f"Send the link again then and it plays. If Discord shows this again, it kept it: put ?again on the link. "
-            f"A part of the video up to {_clock(part)} long plays at once: put start and end on the link, like ?start=1:00&end={_clock(60 + min(part, 60))}")
-    return _card(req, f"This video is {_clock(dur)} long. It will be ready in about {wait}", text, _file(_base(req), m, "png"))
-
-
 def _guide_values(req: Request) -> dict:
     # the guide's links are x.com's, on this host itself
     host = _host(req)
@@ -1184,8 +1152,11 @@ async def post(path: str, req: Request):
             render(tid, f)
             meta = await asyncio.to_thread(_pending, tid, post_, f)
             if discord and meta["ext"] == "mp4" and await is_long(tid, f):
-                # Discord would give up on the file long before it is done
-                return _notice(req, meta, _length(lead, f))
+                # Discord would give up on the file long before it is done:
+                # it gets the site's own video now, the render once it is done
+                if f.media:
+                    return RedirectResponse(lead["url"], status_code=302)
+                return HTMLResponse(_plain(req, tid, post_, f.query()))
     except Busy:
         return _onward(req)
     except rs.ResolveError as e:
