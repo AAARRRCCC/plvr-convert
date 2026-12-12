@@ -121,6 +121,24 @@ def test_profile_link_in_a_browser_goes_to_x():
     assert r.status_code == 302 and r.headers["location"] == "https://x.com/someone?s=20"
 
 
+def test_a_whole_link_pasted_after_the_host():
+    c = client()
+    for path, onward in (("/https://x.com/someone/status/5?s=20", "https://x.com/someone/status/5?s=20"),
+                         ("/https:/x.com/someone/status/5", "https://x.com/someone/status/5"),
+                         ("/x.com/someone/status/5", "https://x.com/someone/status/5"),
+                         ("/https://mobile.twitter.com/someone", "https://x.com/someone"),
+                         ("/www.x.com/someone", "https://x.com/someone"),
+                         ("/https://x.com", "https://x.com/"),
+                         ("/https://substack.com/@writer/note/c-5", "https://substack.com/@writer/note/c-5")):
+        r = c.get(path, headers={"User-Agent": BROWSER}, follow_redirects=False)
+        assert r.status_code == 302 and r.headers["location"] == onward, path
+
+
+def test_a_pasted_profile_link_renders_for_a_chat_app(timeline):
+    r = client().get("/https://x.com/someone?top", headers={"User-Agent": TELEGRAM})
+    assert f"https://{HOST}/m/q/top=1/u_someone.png" in r.text
+
+
 def test_reserved_and_missing_profiles_go_to_x(timeline):
     c = client()
     for path in ("/home", "/explore", "/nobody"):

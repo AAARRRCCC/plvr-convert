@@ -199,6 +199,28 @@ async def lifespan(app):
 
 app = FastAPI(title="embed", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
+# a whole link pasted after this host, https://<this host>/https://x.com/...,
+# with or without its scheme, and with the scheme's // collapsed to one / as
+# some proxies leave it
+PASTED = re.compile(r"^/(?:https?:/{1,2})?(?:(?:www|mobile)\.)?(?:x|twitter|substack)\.com(?=/|$)", re.I)
+
+
+class _Unpaste:
+    """Takes a pasted link's site off the path before anything routes it, so
+    the post, the shard's forward and the onward redirect see /user/status/1."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and (m := PASTED.match(scope["path"])):
+            scope = dict(scope, path=scope["path"][m.end():] or "/")
+            scope["raw_path"] = scope["path"].encode("latin-1", "replace")
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_Unpaste)
+
 
 # --------------------------------------------------------------- renders ---
 
