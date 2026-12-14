@@ -3,6 +3,8 @@
 POST /api/resolve   {url, mode?}                 -> the media at that link (mode "shot": the post itself;
                                                    mode "photos", or an x.com or Instagram post of only photos: each photo)
 POST /api/prepare   {url, item?, options}       -> a signed download link
+POST /api/preview   {url, item?}                -> a signed link to a small copy for the trimmer
+GET  /api/preview/<name>?t=<token>              -> that copy: passed through with ranges, or remuxed
                     {url, photos, options}      -> photos of a post (a list of indexes, or "all"): one as itself, more as a zip
 GET  /api/download/<name>?t=<token>             -> the file, streamed
 GET  /api/sites                                 -> the sites yt-dlp supports
@@ -62,10 +64,11 @@ class Gate:
     """Per-client and global caps: a resolve budget per minute, and a cap on
     streams open at once, so one client cannot use all of the pod's capacity."""
 
-    def __init__(self):
+    def __init__(self, total: int = MAX_STREAMS, per_ip: int = MAX_STREAMS_PER_IP):
         self.recent: dict[str, deque] = defaultdict(deque)
         self.open: dict[str, int] = defaultdict(int)
         self.total = 0
+        self.max_total, self.max_per_ip = total, per_ip
 
     def resolve_ok(self, ip: str) -> bool:
         q, now = self.recent[ip], time.time()
@@ -77,7 +80,7 @@ class Gate:
         return True
 
     def acquire(self, ip: str) -> bool:
-        if self.total >= MAX_STREAMS or self.open[ip] >= MAX_STREAMS_PER_IP:
+        if self.total >= self.max_total or self.open[ip] >= self.max_per_ip:
             return False
         self.total += 1
         self.open[ip] += 1
@@ -91,6 +94,9 @@ class Gate:
 
 
 gate = Gate()
+# The trimmer's players: a scrub is a run of short ranged reads, two players a
+# page, and a read that is cut off when the player seeks again ends at once.
+previews = Gate(int(os.environ.get("MAX_PREVIEWS", 24)), int(os.environ.get("MAX_PREVIEWS_PER_IP", 6)))
 
 
 def client_ip(req: Request) -> str:
@@ -257,6 +263,53 @@ async def api_prepare(req: Request):
     payload = {"u": url, "i": item, "o": {k: v for k, v in opts.items() if v != planning.DEFAULTS.get(k)}}
     t = tokens.sign(payload)
     return {"token": t, "url": f"/api/download/{quote(p.filename)}?t={t}", **p.describe()}
+
+
+@app.post("/api/preview")
+async def api_preview(req: Request):
+    """A link to a small copy of the video for the page's trimmer."""
+    body = await req.json()
+    url = str(body.get("url") or "").strip()
+    item = body.get("item")
+    try:
+        key, info = await rs.resolve(url)
+        p = planning.preview(rs.pick(info, int(item) if item is not None else None))
+    except rs.ResolveError as e:
+        return err(str(e), 422)
+    t = tokens.sign({"u": url, "i": item, "pv": 1})
+    return {"url": f"/api/preview/{p.filename}?t={t}", "method": p.method, "label": p.label, "size": p.size}
+
+
+@app.get("/api/preview/{name}")
+async def api_preview_stream(name: str, t: str, req: Request):
+    payload = tokens.verify(t)
+    if not payload or not payload.get("pv"):
+        return err("that preview has expired, open the trimmer again", 403)
+    ip = client_ip(req)
+    try:
+        key, info = await rs.resolve(payload["u"])
+        p = planning.preview(rs.pick(info, int(payload["i"]) if payload.get("i") is not None else None))
+    except rs.ResolveError as e:
+        return err(str(e), 422)
+    if not previews.acquire(ip):
+        return err("too many previews open, close one and try again", 429)
+    try:
+        started = await (stream.proxy(p, req.headers.get("range")) if p.method == "proxy" else stream.ffmpeg(p, None))
+    except Exception as e:
+        previews.release(ip)
+        if not isinstance(e, rs.ResolveError):
+            log.exception("preview failed to start")
+        return err(str(e) if isinstance(e, rs.ResolveError) else "the preview couldn't start", 502)
+
+    async def body():
+        try:
+            async for chunk in started.body():
+                yield chunk
+        finally:
+            previews.release(ip)
+
+    return StreamingResponse(body(), status_code=started.status, media_type=p.mime,
+                             headers={**started.headers, "Cache-Control": "private, max-age=600", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/api/download/{name}")

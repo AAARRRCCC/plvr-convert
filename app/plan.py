@@ -254,6 +254,15 @@ def _video(info, fs, o, v: Fmt, meta, dur, clip) -> Plan:
     if a is not None and ext == "webm" and a.acodec not in ("opus", "vorbis"):
         acodec = ["-c:a", "libopus", "-b:a", "160k"]
     out = _out(ext)
+    if _cuts_in(o):
+        vc, ac = _encoders(ext)
+        plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, _encoded(ext)), f"{qual} · {_encoded(ext)} · cut exactly", 0, inputs=inputs,
+                    args=maps + vc + ac + dur + meta + out)
+        if ext != "mkv":
+            vc, ac = _encoders("mkv")
+            plan.fallbacks.append(Plan("ffmpeg", "mkv", filename(info, o, "mkv", qual, "h264"), f"{qual} · h264 · cut exactly (mkv)", 0, inputs=inputs,
+                                       args=maps + vc + ac + dur + meta + _out("mkv")))
+        return plan
     args = maps + ["-c:v", "copy"] + acodec + dur + meta + out
     plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, v.vcodec), f"{qual} · {v.vcodec} · {'remuxed' if len(inputs) == 1 else 'merged'}", size, inputs=inputs, args=args)
     if ext != "mkv":
@@ -264,12 +273,42 @@ def _video(info, fs, o, v: Fmt, meta, dur, clip) -> Plan:
     return plan
 
 
+def _cuts_in(o: dict) -> bool:
+    """A part that starts after 0 is re-encoded. A copy can only start on a
+    keyframe, and some sites put those 8s apart (TikTok): the file would begin
+    seconds before the frame picked. A part that only ends early is copied;
+    a copy stops within a frame of the end asked for."""
+    return bool(o["start"])
+
+
+def _encoded(ext: str) -> str:
+    return "vp9" if ext == "webm" else "h264"
+
+
+def _encoders(ext: str) -> tuple[list[str], list[str]]:
+    """The video and audio encoders of a re-encoded cut, for that container."""
+    if ext == "webm":
+        return (["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-crf", "32", "-b:v", "0"],
+                ["-c:a", "libopus", "-b:a", "160k"])
+    return (["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"],
+            ["-c:a", "aac", "-b:a", "192k"])
+
+
 def _mute(info, fs, o, v: Fmt, meta, dur, clip) -> Plan:
     qual = f"{v.p}p" if v.p else "video"
     ext = _container(o, v, None)
     if v.kind == "video" and v.direct and not clip and (o["container"] == "auto" or o["container"] == v.ext):
         ext = v.ext if v.ext in MIME else "mp4"
         return Plan("proxy", ext, filename(info, o, ext, qual, v.vcodec, "mute"), f"{qual} · {v.vcodec} · no audio · direct", v.size, src=v)
+    if _cuts_in(o):
+        vc, _ = _encoders(ext)
+        plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, _encoded(ext), "mute"), f"{qual} · {_encoded(ext)} · no audio · cut exactly", 0, inputs=[v],
+                    args=["-map", "0:v:0", "-an", *vc] + dur + meta + _out(ext))
+        if ext != "mkv":
+            vc, _ = _encoders("mkv")
+            plan.fallbacks.append(Plan("ffmpeg", "mkv", filename(info, o, "mkv", qual, "h264", "mute"), f"{qual} · h264 · no audio · cut exactly (mkv)", 0,
+                                       inputs=[v], args=["-map", "0:v:0", "-an", *vc] + dur + meta + _out("mkv")))
+        return plan
     args = ["-map", "0:v:0", "-an", "-c:v", "copy"] + dur + meta + _out(ext)
     plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, v.vcodec, "mute"), f"{qual} · {v.vcodec} · no audio", v.size, inputs=[v], args=args)
     if ext != "mkv":
@@ -292,6 +331,10 @@ def _audio(info, fs, o, meta, dur, clip) -> Plan:
         fmt = {"aac": "m4a", "opus": "opus", "mp3": "mp3", "vorbis": "ogg", "flac": "flac"}.get(codec or "", "m4a")
     unknown = codec == "other" and fmt == "m4a"  # an HLS track that didn't say; almost always aac
     copy = unknown or (fmt == "m4a" and codec == "aac") or (fmt == "opus" and codec == "opus") or (fmt == "mp3" and codec == "mp3") or (fmt == "ogg" and codec in ("vorbis", "opus")) or (fmt == "flac" and codec == "flac")
+    if copy and not src_is_audio and _cuts_in(o):
+        # sound copied out of a video starts at the video's keyframe before the
+        # cut; an audio-only file seeks to within a packet, so it is still copied
+        copy = unknown = False
     br = o["abitrate"] + "k"
     label = f"{fmt} · {'copied' if copy else 'converted'}"
 
@@ -367,6 +410,39 @@ def _gif(info, fs, o, dur, *, force_native: bool = False) -> Plan:
     fps_lbl = "native fps" if fps == "native" else f"{fps}fps"
     label = "gif · native" if (w == "native" and fps == "native") else f"gif · {w_lbl} · {fps_lbl}"
     return Plan("ffmpeg", "gif", filename(info, o, "gif", w_tag, None, "gif"), label, 0, inputs=[v, v], args=args, in_args=dur)
+
+
+PREVIEW_P = 480  # the trimmer's player is about 300px tall; 480p stays sharp on a 2x screen
+
+
+def preview(info: dict) -> Plan:
+    """A copy of the video small enough to scrub in the page's trimmer: a
+    plain h264 (or vp9, av1) file the browser plays itself, passed through
+    so the player's seeks become ranged reads. With none, the smallest h264
+    stream copied into an mp4, which the page reads whole before trimming."""
+    every = formats(info)
+    fs = [f for f in every if f.kind != "audio" and f.vcodec in ("h264", "vp9", "av1")]
+    # x.com lists its plain mp4s without a codec; a plain mp4 is almost always h264
+    fs += [f for f in every if f.kind != "audio" and f.vcodec == "other" and f.direct and f.ext in ("mp4", "m4v")]
+    if not fs:
+        raise ResolveError("this one can't be previewed; type the times instead")
+
+    def fit(f: Fmt):
+        # h264 plays everywhere; sound helps find the part; then the nearest to
+        # PREVIEW_P, a bigger one over a smaller one when equally near
+        return (f.vcodec == "h264", f.kind == "progressive", -abs(f.p - PREVIEW_P), f.p)
+
+    plain = [f for f in fs if f.direct and f.ext in ("mp4", "m4v", "webm") and not f.hdr]
+    if plain:
+        f = max(plain, key=fit)
+        return Plan("proxy", f.ext if f.ext != "m4v" else "mp4", "preview." + f.ext, f"preview · {f.p}p · {f.vcodec}", f.size, src=f)
+    h264 = [f for f in fs if f.vcodec == "h264"]
+    if not h264:
+        raise ResolveError("this one can't be previewed; type the times instead")
+    f = max(h264, key=fit)
+    maps = ["-map", "0:v:0", "-map", "0:a:0?"] if f.kind == "progressive" else ["-map", "0:v:0"]
+    return Plan("ffmpeg", "mp4", "preview.mp4", f"preview · {f.p}p · copied", 0, inputs=[f],
+                args=maps + ["-c", "copy"] + _out("mp4"))
 
 
 def _out(ext: str) -> list[str]:
