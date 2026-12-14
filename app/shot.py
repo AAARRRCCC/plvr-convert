@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import os
@@ -57,6 +58,7 @@ class Shot:
     start: float = 0.0   # where the lead video is read from
     loops: int = 0       # extra plays of the lead video, -1 for no end
     fps: Fraction = field(default_factory=lambda: Fraction(FPS))   # frames a second of the mp4
+    copy_audio_from: str | None = None  # only the exact variant checked by ffprobe
 
     @property
     def cells(self):
@@ -259,26 +261,54 @@ def frame_rate(num: int, den: int) -> Fraction:
     return min(r, Fraction(FPS)).limit_denominator(1001) if r >= 5 else Fraction(FPS)
 
 
-async def probe_rate(item: dict, w: int, h: int, fit: str, timeout: float = 2.0) -> Fraction:
-    """The frame rate to draw a video at, read from the file a cell w x h
-    reads; FPS if it can't be read in time."""
+async def probe_video(item: dict, timeout: float = 2.0) -> dict:
+    """Read the selected file once for both timing and stream-copy decisions."""
     proc = None
     try:
-        f = _fmt(dict(item, url=source(item, w, h, fit)))
-        assert_public(f.url)
+        f = _fmt(item)
+        await asyncio.to_thread(assert_public, f.url)
         proc = await asyncio.create_subprocess_exec(
-            FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=avg_frame_rate", "-of", "csv=p=0", *PROTOCOLS, _urlfor(f),
+            FFPROBE, "-v", "error", "-show_entries",
+            "stream=codec_type,codec_name,avg_frame_rate,pix_fmt,width,height,sample_aspect_ratio,"
+            "profile,channels,start_time,duration,bit_rate:stream_side_data=rotation:format=size,duration",
+            "-of", "json", *PROTOCOLS, _urlfor(f),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
-        num, _, den = out.decode(errors="replace").strip().splitlines()[0].strip(",").partition("/")
-        return frame_rate(int(num), int(den or 1))
-    except (OSError, ValueError, IndexError, asyncio.TimeoutError, ResolveError) as e:
-        log.info("probe rate %s: %s", str(item.get("url"))[-40:], type(e).__name__)
-        return Fraction(FPS)
+        return json.loads(out) if proc.returncode == 0 else {}
+    except (OSError, ValueError, asyncio.TimeoutError, ResolveError) as e:
+        log.info("probe video %s: %s", str(item.get("url"))[-40:], type(e).__name__)
+        return {}
     finally:
         if proc and proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+def video_stream(probe: dict) -> dict:
+    return next((s for s in probe.get("streams", []) if s.get("codec_type") == "video"), {})
+
+
+def video_rate(probe: dict) -> Fraction:
+    num, _, den = video_stream(probe).get("avg_frame_rate", "").partition("/")
+    try:
+        return frame_rate(int(num), int(den or 1))
+    except ValueError:
+        return Fraction(FPS)
+
+
+def audio_fits(probe: dict, duration: float, kbps: int) -> bool:
+    """Copy only a single, aligned AAC-LC track that fits the audio budget."""
+    tracks = [s for s in probe.get("streams", []) if s.get("codec_type") == "audio"]
+    if len(tracks) != 1 or kbps < 64:
+        return False
+    a = tracks[0]
+    try:
+        return (a["codec_name"] == "aac" and a["profile"] == "LC" and a["channels"] in (1, 2)
+                and 0 < int(a["bit_rate"]) <= kbps * 1000
+                and all(float(t["start_time"]) == 0 and abs(float(t["duration"]) - duration) <= 0.05
+                        for t in (a, video_stream(probe))))
+    except (KeyError, ValueError, TypeError):
+        return False
 
 
 def encoder(preset: str, kbps: int | None = None) -> list[str]:
@@ -303,6 +333,7 @@ def command(shot: Shot, preset: str = "veryfast", audio: int = 160, kbps: int | 
     L, p = shot.layout, shot.plan
     dur = float(p.args[0]) if p.args else 0
     argv = [FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-filter_complex_threads", str(FILTER_THREADS)]
+    copy_audio = False
     for c in L.cells:
         f = _fmt(dict(c.item, url=source(c.item, c.w, c.h, c.fit)))
         assert_public(f.url)
@@ -312,6 +343,7 @@ def command(shot: Shot, preset: str = "veryfast", audio: int = 160, kbps: int | 
             if dur:
                 argv += ["-stream_loop", "-1"]
         else:
+            copy_audio = f.url == shot.copy_audio_from and not shot.start and not shot.loops
             if shot.loops:
                 argv += ["-stream_loop", str(shot.loops)]
             if shot.start:
@@ -322,7 +354,9 @@ def command(shot: Shot, preset: str = "veryfast", audio: int = 160, kbps: int | 
     argv += ["-filter_complex", ";".join(parts), "-map", f"[{out}]"]
     if not any(c.master and c.item.get("mute") for c in L.cells):
         argv += ["-map", f"{master}:a?"]
-    argv += [*encoder(preset, kbps), "-r", str(shot.fps), "-c:a", "aac", "-b:a", f"{audio}k", "-shortest"]
+    argv += [*encoder(preset, kbps), "-r", str(shot.fps)]
+    argv += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", f"{audio}k"]
+    argv += ["-shortest"]
     if dur:
         argv += ["-t", f"{dur:.3f}"]
     return argv

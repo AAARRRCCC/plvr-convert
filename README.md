@@ -31,7 +31,12 @@ own preview. Discord is redirected to the mp4 at once and streamed it while
 it renders, so it plays like an upload; other link-preview fetchers get Open
 Graph tags; a browser goes on to x.com. Run it with `uvicorn app.embed:app`.
 
-Every video is rendered, up to `MAX_RENDER` (10 min). Discord gives up about
+For `?media` with one whole video, the server can copy the tracks straight
+into a seekable MP4. It checks the size, timing, aspect ratio and codecs
+first. A muted video drops its audio track. Clips, grids, videos that need
+padding and failed copies go through the regular encoder.
+
+The server renders videos up to `MAX_RENDER` (10 min). Discord gives up about
 10s into reading a video, so a render is fitted to `RENDER_SECONDS` (6) of
 work at `RENDER_RATE` megapixel-frames a second (`GPU_RATE` on the card), a
 figure each render corrects from its own time. The video is encoded by the
@@ -45,12 +50,22 @@ and not to the card around it. Each video is read at its own frame rate,
 from the smallest of its files that fills its cell (Mux's `medium.mp4` for a
 Substack upload).
 
-A video too long for that is not squeezed into it. Discord gets a notice in
-place of the video: the post's image, how long the render will take, to send
-the link again then, and the `start` and `end` flags for a part that plays
-at once. The render runs meanwhile at full size and low priority, to
-`LONG_MB` (32), and is kept for `LONG_TTL` (a day). Other chat apps get the
-usual tags and wait on the file.
+Full cards copy aligned AAC-LC audio when it fits the budget. The video
+encoder still draws the whole card. It sends half-second fragments as it
+works so the first frames can arrive before the next keyframe.
+
+After `RENDER_TTL`, a new request still reads the post and redraws the card.
+For X videos with fixed media URLs, the server can reuse the MP4 if the
+redrawn PNG and all video inputs match. These files stay eligible for
+revalidation up to `LONG_TTL`, subject to the same disk limit.
+Run `python tools/bench_embed.py` with the dev dependencies to measure
+cold renders, expired cards and queue latency separately.
+
+For a longer render, Discord gets the site's own video while the full card
+renders in the background. Long renders run one at a time at low priority.
+Only the active one holds a render slot, so a burst leaves room for shorter
+posts. The full-size result targets `LONG_MB` (32) and stays in the cache for
+`LONG_TTL` (a day). Other chat apps get the usual tags and wait on the file.
 
 Substack notes work the same way (`app/substack.py`) on the embed domain's
 `substack.` subdomain: put `substack.<embed domain>` in place of

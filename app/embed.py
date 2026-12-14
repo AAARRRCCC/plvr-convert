@@ -235,7 +235,7 @@ class Cancelled(Exception):
 _jobs: dict[str, asyncio.Task] = {}
 _slots = asyncio.Semaphore(RENDERS)
 _began: dict[str, float] = {}               # per running post render: when it started
-_verdicts: dict[str, asyncio.Future] = {}   # and whether it is a long one, once it knows
+_previews: dict[str, asyncio.Future] = {}  # tags and long-video decision, before the files are ready
 _long_slot = asyncio.Semaphore(1)           # long composes, one at a time
 
 
@@ -274,24 +274,22 @@ def _site(rid: str) -> str:
     return "substack" if rid.startswith(("ss_", "su_")) else "x"
 
 
-def render(tid: str, f: flags.Flags) -> asyncio.Task:
+def render(tid: str, f: flags.Flags, post: dict | None = None) -> asyncio.Task:
     """The render of one post with these flags, started if it isn't already running."""
     name = _name(tid, f)
     fresh = name not in _jobs
-    t = _start(name, lambda info: _render_job(tid, f, info))
+    t = _start(name, lambda info: _render_job(tid, f, info, post))
     if fresh:
         _began[name] = time.time()
-        v = _verdicts[name] = asyncio.get_running_loop().create_future()
-        # a render that ends without saying is not a long one
-        t.add_done_callback(lambda t: (_began.pop(name, None), _verdicts.pop(name, None), v.done() or v.set_result(False)))
     return t
 
 
-async def is_long(tid: str, f: flags.Flags) -> bool:
-    """Whether the render of this post that is running is a long one, once
-    it knows; False when none is."""
-    v = _verdicts.get(_name(tid, f))
-    return bool(v and await asyncio.shield(v))
+async def _preview(name: str, job: asyncio.Task) -> dict:
+    """Share the render's layout with page and file requests. A failure
+    before layout comes from the job itself, just as it does for a file."""
+    ready = _previews[name]
+    await asyncio.wait((ready, job), return_when=asyncio.FIRST_COMPLETED)
+    return ready.result() if ready.done() else await _finished(None, lambda: job)
 
 
 def render_profile(pid: str, f: flags.Flags) -> asyncio.Task:
@@ -305,8 +303,17 @@ def _start(name: str, job) -> asyncio.Task:
             metrics.render_done("busy", "unknown", 0)
             raise Busy()
         metrics.POSTS.inc()
+        _previews[name] = asyncio.get_running_loop().create_future()
         t = _jobs[name] = asyncio.create_task(_counted(job))
-        t.add_done_callback(lambda t: (_jobs.pop(name, None), t.cancelled() or t.exception()))
+
+        def finished(task):
+            _jobs.pop(name, None)
+            _previews.pop(name, None)
+            _began.pop(name, None)
+            if not task.cancelled():
+                task.exception()
+
+        t.add_done_callback(finished)
     return t
 
 
@@ -382,28 +389,43 @@ async def _counted(job) -> dict:
         metrics.render_done(outcome, info["ext"], time.monotonic() - t0)
 
 
-async def _render_job(tid: str, f: flags.Flags, info: dict) -> dict:
+async def _render_job(tid: str, f: flags.Flags, info: dict, post: dict | None) -> dict:
     t0 = time.time()
     name = _name(tid, f)
-    post = await _post(tid, f)
-    s = await asyncio.to_thread(_make, post, f)
-    L = s.layout
-    meta = _describe(tid, post, L, f)
+    if post is None:
+        post = await _post(tid, f)
+    gif = _lone_gif(post, f)
+    long = False
+    if gif:
+        # A real GIF needs neither a card nor the duration probe used to
+        # loop a GIF inside an MP4.
+        meta = _describe(tid, post, *_gif_size(gif), "gif", f)
+    else:
+        s = await asyncio.to_thread(_make, post, f)
+        L = s.layout
+        meta = _describe(tid, post, L.width, L.height, "mp4" if L.cells else "png", f)
+        # Decide once, at the assumed frame rate. Discord uses the same
+        # decision when it chooses between the plain embed and the render.
+        if L.cells:
+            dur = float(s.plan.args[0]) if s.plan.args else 0
+            long = _fit(L.width, L.height, dur, Fraction(shot.FPS), _composing, _gpu()) is None
+            if long:
+                meta["long"] = True
     info["ext"] = meta["ext"]
-    # decided once, here, at the frame rate every video is taken to have
-    # until its own is read: the page Discord gets goes by it too
-    long = meta["ext"] == "mp4" and _fit(L.width, L.height, float(s.plan.args[0]) if s.plan.args else 0, Fraction(shot.FPS), _composing, _gpu()) is None
-    if long:
-        meta["long"] = True
-    v = _verdicts.get(name)
-    if v and not v.done():
-        v.set_result(long)
+    _previews[name].set_result(meta)
     try:
         waited = time.monotonic()
-        async with _slots:
+        # A long compose waits its turn without booking a renderer. Otherwise
+        # a burst of long posts can leave every slot waiting on one encoder.
+        async with _long_slot if long else contextlib.nullcontext(), _slots:
             metrics.RENDER_WAIT_SECONDS.observe(time.monotonic() - waited)
             with metrics.running():
-                await _make_files(s, L, post, f, meta, name)
+                if gif:
+                    await _gif(gif, GIF_DIR / f"{name}.gif", f)
+                else:
+                    reuse = await _make_files(s, name, long)
+                    if reuse:
+                        meta["reuse"] = reuse
         _write(_home(meta["ext"]) / f"{name}.json", json.dumps(meta).encode())
     except asyncio.CancelledError:
         log.info("cancelled %s%s after %.1fs", tid, f.query(), time.time() - t0)
@@ -439,6 +461,7 @@ async def _profile_job(pid: str, f: flags.Flags, info: dict) -> dict:
     name = _pname(pid, f)
     b, meta = await _profile_board(pid, f)
     info["ext"] = "png"
+    _previews[name].set_result(meta)
     async with _slots:
         with metrics.running():
             png = await asyncio.to_thread(profile.render, b)
@@ -449,24 +472,65 @@ async def _profile_job(pid: str, f: flags.Flags, info: dict) -> dict:
     return meta
 
 
-async def _make_files(s: shot.Shot, L: card.Layout, post: dict, f: flags.Flags, meta: dict, name: str) -> None:
-    if meta["ext"] == "gif":
-        await _gif(_lone_gif(post, f), GIF_DIR / f"{name}.gif", f)
-        return
+def _previous_video(dest: Path) -> dict | None:
+    """An expired video can save an encode, never a fresh read of the post."""
+    try:
+        desc = dest.with_suffix(".json")
+        if RENDER_TTL < time.time() - desc.stat().st_mtime <= LONG_TTL:
+            reuse = json.loads(desc.read_bytes()).get("reuse")
+            if reuse and dest.stat().st_size == reuse["size"]:
+                return reuse
+    except (OSError, KeyError, ValueError):
+        pass
+    return None
+
+
+async def _make_files(s: shot.Shot, name: str, long: bool) -> dict | None:
+    L = s.layout
+    video = DIR / f"{name}.mp4"
+    # Only X's fixed media URLs identify the underlying video. A Substack
+    # upload can redirect to a different file behind the same address.
+    reusable = (not long and bool(L.cells) and not _bare_video(s, float(s.plan.args[0]))
+                and all(c.item["url"].startswith("https://video.twimg.com/") for c in L.cells))
+    previous = _previous_video(video) if reusable else None
     # the poster is the card with each video's thumbnail drawn in: the png
     # itself for a post without video, the preview image for one with. It
     # is drawn once, and the mp4's card is that with the cells cut out
-    drawing = asyncio.create_task(asyncio.to_thread(card.draw, L, False))
+    def draw():
+        card.prefetch([L])
+        return card.draw(L, False)
+
+    drawing = asyncio.create_task(asyncio.to_thread(draw))
     drawing.add_done_callback(lambda t: t.cancelled() or t.exception())
 
-    async def poster() -> None:
+    async def poster() -> str | None:
         # written as soon as it is drawn: a request for it doesn't wait on the video
-        _write(DIR / f"{name}.png", await asyncio.to_thread(card.png, await drawing))
+        png = await asyncio.to_thread(card.png, await drawing)
+        _write(DIR / f"{name}.png", png)
+        if reusable:
+            # Include actual pixels (timestamps, counts, avatars, text) and
+            # everything a still cannot show (tracks, placement, trim, mute).
+            inputs = [s.start, s.loops, s.plan.args, [dataclasses.asdict(c) for c in L.cells]]
+            h = hashlib.sha256(png)
+            h.update(json.dumps(inputs, sort_keys=True).encode())
+            return h.hexdigest()
 
-    if L.cells:
-        await asyncio.gather(poster(), _mp4(s, DIR / f"{name}.mp4", drawing, bool(meta.get("long"))))
-    else:
+    if not L.cells:
         await poster()
+        return None
+    if previous:
+        digest = await poster()
+        if digest == previous["digest"] and video.exists():
+            os.utime(video)
+            _whole.add(name)
+            log.info("reused %s after checking the card and video inputs", name)
+            return previous
+        await _mp4(s, video, drawing, long)
+    else:
+        digest, _ = await asyncio.gather(poster(), _mp4(s, video, drawing, long))
+    if digest:
+        return {"digest": digest, "size": video.stat().st_size}
+    return None
 
 
 def _lone_gif(post: dict, f: flags.Flags) -> dict | None:
@@ -537,6 +601,58 @@ def _gpu() -> bool:
     return on and _gpu_using < GPU_RENDERS and time.monotonic() >= _gpu_off_until
 
 
+def _bare_video(s: shot.Shot, dur: float) -> bool:
+    """Only a whole video filling the canvas, with nothing else to draw."""
+    if len(s.cells) != 1 or s.start or s.loops or not dur:
+        return False
+    c = s.cells[0]
+    return (c.item["kind"] == "video" and dur == c.item.get("duration")
+            and not c.radius and (c.x, c.y, c.w, c.h + c.h % 2) == (0, 0, s.layout.width, s.layout.height)
+            and len(s.layout.ops) == 1 and s.layout.ops[0][0] == "poster")
+
+
+def _can_copy(probe: dict, c: card.Cell, limit: int) -> bool:
+    """Keep the source pixels when the file already fits the playback budget."""
+    v = shot.video_stream(probe)
+    try:
+        return (v["codec_name"] == "h264" and v["pix_fmt"] == "yuv420p"
+                and v.get("sample_aspect_ratio", "1:1") == "1:1"
+                and not any(d.get("rotation") for d in v.get("side_data_list", []))
+                and 5 <= Fraction(v["avg_frame_rate"]) <= shot.FPS
+                and abs(v["height"] * c.w / v["width"] - c.h) <= 2
+                and 0 < int(probe["format"]["size"]) < limit
+                and abs(float(probe["format"]["duration"]) - c.item["duration"]) <= 0.1
+                and (c.item.get("mute") or all(t["codec_name"] == "aac" for t in probe["streams"] if t["codec_type"] == "audio")))
+    except (KeyError, ValueError, ZeroDivisionError):
+        return False
+
+
+async def _remux(item: dict, dest: Path, limit: int) -> bool:
+    """Copy the selected tracks to a seekable MP4. Publish only on success so
+    a failed copy can still fall back to the encoder before a stream starts."""
+    tmp = dest.with_suffix(".copy.mp4")
+    argv = [shot.FFMPEG, "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-y",
+            *planning.PROTOCOLS, "-i", shot._urlfor(shot._fmt(item)), "-map", "0:v:0"]
+    if not item.get("mute"):
+        argv += ["-map", "0:a:0?"]
+    argv += ["-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy",
+             "-movflags", "+faststart", "-fs", str(limit), str(tmp)]
+    proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        if await asyncio.wait_for(proc.wait(), RENDER_SECONDS) == 0 and 0 < tmp.stat().st_size < limit:
+            tmp.replace(dest)
+            _whole.add(dest.stem)
+            return True
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        tmp.unlink(missing_ok=True)
+    return False
+
+
 async def _mp4(s: shot.Shot, dest: Path, drawing: asyncio.Future, long: bool = False) -> None:
     """Compose straight into dest as a fragmented mp4, so it can be streamed
     while it grows; the json written after it is what marks it finished.
@@ -545,19 +661,39 @@ async def _mp4(s: shot.Shot, dest: Path, drawing: asyncio.Future, long: bool = F
     global _gpu_off_until
     dur = float(s.plan.args[0]) if s.plan.args else 0
     lead = next(c for c in s.cells if c.master)
-    rate, _ = await asyncio.gather(shot.probe_rate(lead.item, 1, 1, lead.fit), _files(s))
+    # Once we start replacing the video the old signature cannot certify it,
+    # even if the new encode fails partway through.
+    dest.with_suffix(".json").unlink(missing_ok=True)
     try:
         # an expired render's file, which a stream would take for this one's
         dest.unlink(missing_ok=True)
     except OSError:
         pass
-    async with _long_slot if long else contextlib.nullcontext():
-        try:
-            await _compose(s, dest, drawing, dur, rate, long, _gpu())
-        except _Refused as e:
-            _gpu_off_until = time.monotonic() + GPU_RETRY
-            log.warning("the card refused %s, x264 takes it and the next %ds: %s", dest.stem, GPU_RETRY, e)
-            await _compose(s, dest, drawing, dur, rate, long, False)
+    bare = _bare_video(s, dur)
+    if bare:
+        await _files(s)
+    # Probe the variant the encoder normally uses. For a smaller canvas or a
+    # newly discovered Substack variant, command() checks the URL again.
+    item = dict(lead.item, url=shot.source(lead.item, lead.w, lead.h, lead.fit))
+    if bare:
+        probe = await shot.probe_video(item)
+        limit = int((LONG_MB if long else TARGET_MB) * 1_000_000)
+        if _can_copy(probe, lead, limit) and await _remux(item, dest, limit):
+            log.info("copied %s without re-encoding", dest.stem)
+            return
+    else:
+        probe, _ = await asyncio.gather(shot.probe_video(item), _files(s))
+    rate = shot.video_rate(probe)
+    _, audio = _rates(dur, LONG_MB if long else TARGET_MB)
+    if (dur and dur == item.get("duration") and not item.get("mute") and not s.start and not s.loops
+            and shot.audio_fits(probe, dur, audio)):
+        s = dataclasses.replace(s, copy_audio_from=item["url"])
+    try:
+        await _compose(s, dest, drawing, dur, rate, long, _gpu())
+    except _Refused as e:
+        _gpu_off_until = time.monotonic() + GPU_RETRY
+        log.warning("the card refused %s, x264 takes it and the next %ds: %s", dest.stem, GPU_RETRY, e)
+        await _compose(s, dest, drawing, dur, rate, long, False)
     # repack with the index up front for players that seek; a stream still
     # reading the fragmented file keeps its handle, and if the swap fails
     # the fragmented file plays as it is
@@ -585,7 +721,10 @@ async def _compose(s: shot.Shot, dest: Path, drawing: asyncio.Future, dur: float
     W, H = small.layout.width, small.layout.height
     kbps, audio = _rates(dur, LONG_MB if long else TARGET_MB)
     argv = shot.command(small, preset, audio, kbps) + (["-ac", "1"] if audio < 64 else [])
-    argv += ["-g", str(round(GOP_SECONDS * fps)), "-f", "mp4", "-movflags", FRAG, str(dest)]
+    # Flush half a second of playback at a time without adding keyframes.
+    # Otherwise the stream waits for the entire ten-second GOP.
+    argv += ["-g", str(round(GOP_SECONDS * fps)), "-f", "mp4", "-movflags", FRAG,
+             "-frag_duration", "500000", "-flush_packets", "1", str(dest)]
     if long and shutil.which("nice"):
         # behind the composes that have Discord waiting
         argv = ["nice", "-n", "10"] + argv
@@ -647,6 +786,10 @@ def _fit(w: int, h: int, dur: float, rate: Fraction = Fraction(shot.FPS), others
     k = min(1.0, math.sqrt(budget / work))
     if not must and (k < (1.0 if gpu else FAST_SCALE) or _rates(dur)[0] < FAIR_KBPS * w * h / 1e6 * k * k):
         return None
+    # With enough bits for motion, p1 keeps the card sharp and spends less
+    # time encoding each frame. Keep p4 for bitrate-constrained renders.
+    if gpu and _rates(dur)[0] >= 2 * FAIR_KBPS * w * h / 1e6:
+        return 1.0, quick, rate
     if work <= budget * slower:
         return 1.0, best, rate
     return max(MIN_SCALE, k), quick, rate
@@ -695,9 +838,12 @@ async def _files(s: shot.Shot) -> None:
 async def _tail(path: Path, job: asyncio.Task):
     """The file as ffmpeg writes it, until ffmpeg is done with it."""
     done = lambda: job.done() or path.stem in _whole
-    while not path.exists():
+    since = _began.get(path.stem)
+    while not _drawn(path, since):
         if job.done():
-            return
+            if job.cancelled() or job.exception() or not path.exists():
+                return
+            break
         await asyncio.sleep(0.05)
     with open(path, "rb") as f:
         while True:
@@ -731,32 +877,45 @@ def _prune() -> None:
     """Drop renders past their TTL, a long one's being LONG_TTL, then the
     oldest until under MAX_BYTES."""
     now = time.time()
-    long = set()
-    for p in DIR.glob("*.json"):
-        try:
-            if json.loads(p.read_text(encoding="utf-8")).get("long"):
-                long.add(p.stem)
-        except (OSError, ValueError):
-            pass
+    # Only a file between the two expiry times needs its metadata read.
+    # A normal render leaves two or three files, all sharing the same JSON.
+    earliest, latest = sorted((RENDER_TTL, LONG_TTL))
+    lifetimes = {}
     files = []
-    for p in DIR.iterdir():
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        if now - st.st_mtime > (LONG_TTL if p.stem.split(".")[0] in long else RENDER_TTL) + 600:
-            p.unlink(missing_ok=True)
-        else:
-            files.append((st.st_mtime, st.st_size, p))
+    with os.scandir(DIR) as entries:
+        for entry in entries:
+            stem = entry.name.partition(".")[0]
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat()
+            except OSError:
+                continue
+            age = now - st.st_mtime - 600
+            if age > earliest and stem not in _jobs:
+                if age <= latest and stem not in lifetimes:
+                    try:
+                        meta = json.loads((DIR / f"{stem}.json").read_bytes())
+                        long = meta.get("long") or meta.get("reuse")
+                    except (OSError, ValueError):
+                        long = False
+                    lifetimes[stem] = LONG_TTL if long else RENDER_TTL
+                if age > lifetimes.get(stem, latest):
+                    Path(entry.path).unlink(missing_ok=True)
+                    continue
+            files.append((st.st_mtime, st.st_size, entry.name))
     total = sum(f[1] for f in files)
-    for _, size, p in sorted(files):
+    if total <= MAX_BYTES:
+        return
+    for _, size, name in sorted(files):
         if total <= MAX_BYTES:
             break
-        if p.stem.split(".")[0] in _jobs:
+        stem = name.partition(".")[0]
+        if stem in _jobs:
             continue
         # the json goes with its files, so a render is either whole or absent
-        (DIR / f"{p.stem.split('.')[0]}.json").unlink(missing_ok=True)
-        p.unlink(missing_ok=True)
+        (DIR / f"{stem}.json").unlink(missing_ok=True)
+        (DIR / name).unlink(missing_ok=True)
         total -= size
 
 
@@ -977,21 +1136,25 @@ async def _serve(name: str, f: flags.Flags, req: Request):
     t0 = time.monotonic()
     stem = _name(tid, f)
     try:
-        if ext == "mp4" and _meta(stem) is None:
+        meta = _meta(stem)
+        if ext == "mp4" and meta is None:
             job = render(tid, f)
-            if (await _layout_ext(tid, f)) == "mp4":
+            if (await _preview(stem, job))["ext"] == "mp4":
                 what = f"{tid}{f.query()} to {_asker(req)}"
                 log.info("streaming %s mid-render", what)
                 return StreamingResponse(_timed(_tail(DIR / f"{stem}.mp4", job), t0, what), media_type="video/mp4", headers={"Cache-Control": "no-store"})
-        if ext == "png" and _meta(stem) is None:
+            return Response(status_code=404)
+        if ext == "png" and meta is None:
             # a video post's png is its poster, drawn seconds in: it doesn't
             # wait for the video, which for a long one is a minute away
             job, png = render(tid, f), DIR / f"{stem}.png"
             while not job.done() and not _drawn(png, _began.get(stem)):
-                await asyncio.sleep(0.05)
+                await asyncio.wait((job,), timeout=0.05)
             if not job.done():
                 return FileResponse(png, media_type="image/png", headers={"Cache-Control": f"public, max-age={RENDER_TTL}"})
-        meta = await media(tid, f)
+            meta = await _finished(None, lambda: job)
+        if meta is None:
+            meta = await media(tid, f)
     except Busy:
         return Response(status_code=503, headers={"Retry-After": "30"})
     except Cancelled:
@@ -1097,9 +1260,8 @@ async def _profile(req: Request, pid: str, f: flags.Flags, discord: bool):
     try:
         meta = _meta(_pname(pid, f), PROFILE_TTL)
         if meta is None:
-            render_profile(pid, f)
-            _, meta = await _profile_board(pid, f)
-    except Busy:
+            meta = await _preview(_pname(pid, f), render_profile(pid, f))
+    except (Busy, Cancelled):
         return _onward(req)
     except rs.ResolveError as e:
         log.info("profile %s: %s", pid, e)
@@ -1171,15 +1333,14 @@ async def post(path: str, req: Request):
             # the tags and the redirect need only the size and kind, so they go
             # out while the render runs; the file requests that follow stream
             # the mp4 as it is written, or wait on the png
-            render(tid, f)
-            meta = await asyncio.to_thread(_pending, tid, post_, f)
-            if discord and meta["ext"] == "mp4" and await is_long(tid, f):
+            meta = await _preview(_name(tid, f), render(tid, f, post_))
+            if discord and meta.get("long"):
                 # Discord would give up on the file long before it is done:
                 # it gets the site's own video now, the render once it is done
                 if f.media:
                     return RedirectResponse(lead["url"], status_code=302)
                 return HTMLResponse(_plain(req, tid, post_, f.query()))
-    except Busy:
+    except (Busy, Cancelled):
         return _onward(req)
     except rs.ResolveError as e:
         log.info("post %s: %s", tid, e)
@@ -1191,19 +1352,6 @@ async def post(path: str, req: Request):
     return HTMLResponse(_og(req, meta, bare=discord))
 
 
-async def _layout_ext(tid: str, f: flags.Flags) -> str:
-    """Whether a post renders to mp4 or png, from its layout alone."""
-    post = await _post(tid, f)
-    return (await asyncio.to_thread(_pending, tid, post, f))["ext"]
-
-
-def _pending(tid: str, post: dict, f: flags.Flags) -> dict:
-    """What the tags need while the render is still running."""
-    return _describe(tid, post, card.layout(post, f.theme, f.stats, max_lines=f.lines or FULL, media_only=f.media), f)
-
-
-def _describe(tid: str, post: dict, L: card.Layout, f: flags.Flags) -> dict:
-    g = _lone_gif(post, f)
-    w, h, ext = (*_gif_size(g), "gif") if g else (L.width, L.height, "mp4" if L.cells else "png")
+def _describe(tid: str, post: dict, w: int, h: int, ext: str, f: flags.Flags) -> dict:
     return {"id": tid, "url": post["url"], "name": post["name"], "handle": post["handle"], "text": tweet.plain_text(post),
             "width": w, "height": h, "ext": ext, "query": f.query()}

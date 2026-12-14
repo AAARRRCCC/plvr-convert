@@ -302,7 +302,11 @@ def long_note(monkeypatch):
         return substack._normalize(raw(int(cid), attachments=[dict(LONG)]))
     monkeypatch.setattr(substack, "fetch", fetch)
     started = []
-    monkeypatch.setattr(embed, "render", lambda tid, f: started.append(tid))
+
+    async def make_files(s, name, long):
+        started.append(name)
+    monkeypatch.setattr(embed, "_make_files", make_files)
+    monkeypatch.setattr(embed, "NVENC", "0")
     return started
 
 

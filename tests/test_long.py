@@ -11,7 +11,6 @@ import json
 import os
 import sys
 import time
-from fractions import Fraction
 
 import httpx
 import pytest
@@ -19,6 +18,7 @@ import pytest
 from app import card, embed, flags, shard, shot, substack
 from app import resolve as rs
 from test_embed_scale import DISCORDBOT, TELEGRAM
+from test_embed_links import post
 from test_substack import LONG, raw
 
 HOST = "embed.example"
@@ -48,7 +48,7 @@ def held(monkeypatch) -> dict:
     video then."""
     hold = {}
 
-    async def make_files(s, L, post, f, meta, name):
+    async def make_files(s, name, long):
         embed._write(embed.DIR / f"{name}.png", b"poster")
         await hold["go"].wait()
         embed._write(embed.DIR / f"{name}.mp4", b"video")
@@ -117,7 +117,7 @@ def test_a_part_of_a_long_video_fits(monkeypatch):
     browse(test)
 
 
-def test_a_render_that_fails_before_it_knows_is_no_long_one(monkeypatch):
+def test_a_render_that_fails_before_layout_releases_preview_waiters(monkeypatch):
     async def fetch(cid, depth):
         raise rs.ResolveError("gone")
     monkeypatch.setattr(substack, "fetch", fetch)
@@ -125,10 +125,76 @@ def test_a_render_that_fails_before_it_knows_is_no_long_one(monkeypatch):
     async def test(c):
         f = flags.parse({})
         t = embed.render("ss_9", f)
-        assert await embed.is_long("ss_9", f) is False
+        with pytest.raises(rs.ResolveError, match="gone"):
+            await embed._preview("ss_9", t)
         with pytest.raises(rs.ResolveError):
             await t
-        assert await embed.is_long("ss_9", f) is False and not embed._verdicts and not embed._began
+        assert not embed._previews and not embed._began
+    browse(test)
+
+
+def test_waiting_long_videos_leave_a_slot_for_short_posts(monkeypatch):
+    a_note(monkeypatch, 400)
+    monkeypatch.setattr(embed, "_slots", asyncio.Semaphore(2))
+    monkeypatch.setattr(embed, "_long_slot", asyncio.Semaphore(1))
+    release = asyncio.Event()
+    started = []
+
+    async def files(s, name, long):
+        started.append(name)
+        if long:
+            await release.wait()
+
+    monkeypatch.setattr(embed, "_make_files", files)
+
+    async def run():
+        f = flags.Flags()
+        first = embed.render("ss_1", f)
+        await embed._preview("ss_1", first)
+        second = embed.render("ss_2", f)
+        await embed._preview("ss_2", second)
+        try:
+            short = embed.render("ss_3", flags.Flags(end=3))
+            assert "long" not in await asyncio.wait_for(short, 3)
+            assert started == ["ss_1", embed._name("ss_3", flags.Flags(end=3))]
+        finally:
+            release.set()
+            await asyncio.gather(first, second)
+        assert started[-1] == "ss_2"
+    asyncio.run(run())
+
+
+def test_page_and_stream_share_one_layout_and_one_source_read(monkeypatch):
+    a_note(monkeypatch, 30)
+    hold = held(monkeypatch)
+    reads, layouts = [], []
+    fetch, layout = substack.fetch, card.layout
+
+    async def read(*args):
+        reads.append(args)
+        return await fetch(*args)
+
+    def measure(*args, **kw):
+        layouts.append(args)
+        return layout(*args, **kw)
+
+    monkeypatch.setattr(substack, "fetch", read)
+    monkeypatch.setattr(card, "layout", measure)
+
+    async def test(c):
+        hold["go"] = asyncio.Event()
+        old = embed.DIR / "ss_5.mp4"
+        old.write_bytes(b"expired")
+        os.utime(old, (100, 100))
+        page = await c.get(NOTE, headers={"User-Agent": DISCORDBOT})
+        assert page.status_code == 302
+        job = embed._jobs["ss_5"]
+        stream = asyncio.create_task(c.get(page.headers["location"]))
+        assert (await c.get("/m/ss_5.png")).content == b"poster"
+        hold["go"].set()
+        assert (await stream).content == b"video"
+        await job
+        assert len(reads) == len(layouts) == 1
     browse(test)
 
 
@@ -151,6 +217,64 @@ def test_a_long_render_outlives_the_others(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["2.json", "2.mp4", "2.png"]
 
 
+def test_prune_reads_only_ambiguous_ages_and_still_enforces_size(tmp_path, monkeypatch):
+    render_on_disk(tmp_path, "1", 100)
+    render_on_disk(tmp_path, "2", 10)
+    render_on_disk(tmp_path, "3", embed.LONG_TTL + 3600)
+    monkeypatch.setattr(json, "loads", lambda *a: pytest.fail("unnecessary metadata read"))
+    monkeypatch.setattr(embed, "MAX_BYTES", sum(p.stat().st_size for p in tmp_path.glob("2.*")))
+    embed._prune()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == ["2.json", "2.mp4", "2.png"]
+
+
+def test_expired_card_rechecks_pixels_video_and_file_before_reuse(tmp_path, monkeypatch):
+    item = dict(kind="video", url="https://video.twimg.com/first.mp4", duration=10, w=1280, h=720)
+    current = post(7, media=[item])
+    reads, encodes = [], []
+
+    async def read(tid, f):
+        reads.append(tid)
+        return current
+
+    async def compose(s, dest, drawing, long):
+        encodes.append(dest)
+        dest.write_bytes(b"complete")
+
+    monkeypatch.setattr(embed, "_post", read)
+    monkeypatch.setattr(embed, "_mp4", compose)
+
+    def expire():
+        age = time.time() - embed.RENDER_TTL - 900
+        for p in tmp_path.glob("7.*"):
+            os.utime(p, (age, age))
+        embed._prune()
+        assert embed._meta("7") is None
+
+    async def run():
+        f = flags.Flags()
+        await embed.media("7", f)
+        expire()
+        await embed.media("7", f)
+        assert len(reads) == 2 and len(encodes) == 1
+        expire()
+        current["likes"] = 45
+        await embed.media("7", f)
+        assert len(encodes) == 2
+        expire()
+        item["url"] = "https://video.twimg.com/second.mp4"
+        await embed.media("7", f)
+        assert len(encodes) == 3
+        expire()
+        (tmp_path / "7.mp4").write_bytes(b"partial")
+        await embed.media("7", f)
+        assert len(encodes) == 4
+        expire()
+        item["url"] = "https://elsewhere.example/mutable.mp4"
+        await embed.media("7", f)
+        assert "reuse" not in embed._meta("7")
+    asyncio.run(run())
+
+
 # ------------------------------------------------------ the card and x264 ---
 
 def a_shot(seconds: float = 30) -> shot.Shot:
@@ -171,10 +295,10 @@ def composes(monkeypatch, refuse: bool) -> list:
             raise embed._Refused("OpenEncodeSessionEx failed: out of memory (10)")
         dest.write_bytes(b"video")
 
-    async def probe(item, w, h, fit):
-        return Fraction(30)
+    async def probe(item):
+        return {}
     monkeypatch.setattr(embed, "_compose", compose)
-    monkeypatch.setattr(shot, "probe_rate", probe)
+    monkeypatch.setattr(shot, "probe_video", probe)
     monkeypatch.setattr(shot, "FFMPEG", sys.executable)       # the repack fails, and the file stays as composed
     monkeypatch.setattr(embed, "NVENC", "1")
     monkeypatch.setattr(embed, "_gpu_off_until", 0.0)
@@ -203,10 +327,10 @@ def test_an_expired_renders_file_is_gone_before_the_compose(monkeypatch, tmp_pat
         seen.append(dest.exists())
         dest.write_bytes(b"new")
 
-    async def probe(item, w, h, fit):
-        return Fraction(30)
+    async def probe(item):
+        return {}
     monkeypatch.setattr(embed, "_compose", compose)
-    monkeypatch.setattr(shot, "probe_rate", probe)
+    monkeypatch.setattr(shot, "probe_video", probe)
     monkeypatch.setattr(shot, "FFMPEG", sys.executable)
     (tmp_path / "1.mp4").write_bytes(b"old")
     asyncio.run(embed._mp4(a_shot(), tmp_path / "1.mp4", None))

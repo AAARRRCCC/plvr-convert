@@ -156,6 +156,31 @@ def test_no_video_goes_round_for_good_when_the_length_is_unknown():
     assert "-stream_loop" not in argv and "-t" not in argv
 
 
+def test_audio_copy_requires_one_aligned_track_within_budget():
+    v = dict(codec_type="video", start_time="0", duration="45")
+    a = dict(codec_type="audio", codec_name="aac", profile="LC", channels=2,
+             start_time="0", duration="45.01", bit_rate="96000")
+    assert shot.audio_fits({"streams": [a, v]}, 45, 96)
+    assert not shot.audio_fits({"streams": [a, v]}, 45, 64)
+    assert not shot.audio_fits({"streams": [a, v, a]}, 45, 128)
+    assert not shot.audio_fits({"streams": [a, v]}, 15, 128)
+    for change in [dict(start_time="0.5"), dict(channels=6), dict(profile="HE-AAC"),
+                   dict(codec_name="opus"), dict(bit_rate="N/A"), dict(duration="42")]:
+        assert not shot.audio_fits({"streams": [v, dict(a, **change)]}, 45, 128)
+
+
+def test_only_the_probed_whole_variant_can_copy_audio():
+    c = cell(128, 136, 1036, 584, master=True)
+    s = a_shot(card.Layout(1196, 832, {}, [], [c]), copy_audio_from=c.item["url"])
+    argv = shot.command(s)
+    assert argv[argv.index("-c:a") + 1] == "copy" and "-b:a" not in argv
+    s.start = 2
+    assert "-b:a" in shot.command(s)
+    s.start = 0
+    c.item["variants"] = [dict(url="https://v.example/smaller.mp4", w=960, h=540)]
+    assert "-b:a" in shot.command(s)
+
+
 def test_the_frame_rate_is_the_videos_own_up_to_30():
     assert shot.frame_rate(30, 1) == 30 and shot.frame_rate(25, 1) == 25
     assert shot.frame_rate(24000, 1001) == Fraction(24000, 1001)
@@ -170,10 +195,11 @@ W, H = 1196, 832     # a 16:9 video under a line of text: about a megapixel at 2
 MP = W * H / 1e6
 
 
-def test_a_short_video_is_drawn_whole_with_the_slower_preset():
+def test_a_short_video_is_drawn_whole_with_the_fast_gpu_preset():
     assert embed._fit(W, H, 20) == (1.0, embed.PRESET, Fraction(30))
     assert embed._fit(W, H, 0) == (1.0, embed.PRESET, Fraction(30))
-    assert embed._fit(W, H, 20, gpu=True) == (1.0, "nvenc", Fraction(30)) and embed._fit(W, H, 0, gpu=True)[1] == "nvenc"
+    assert embed._fit(W, H, 20, gpu=True) == (1.0, "nvenc-quick", Fraction(30))
+    assert embed._fit(W, H, 0, gpu=True)[1] == "nvenc"
 
 
 def test_a_longer_one_is_drawn_whole_with_the_quick_settings():

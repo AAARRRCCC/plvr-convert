@@ -310,7 +310,12 @@ def gif_post(monkeypatch):
         return flags.apply(post(int(tid), media=[dict(GIF)]), f)
     monkeypatch.setattr(embed, "_post", fake)
     started = []
-    monkeypatch.setattr(embed, "render", lambda tid, f: started.append(f.query()))
+
+    async def make_gif(item, dest, f):
+        started.append(f.query())
+        dest.write_bytes(b"GIF89a")
+    monkeypatch.setattr(embed, "_gif", make_gif)
+    monkeypatch.setattr(shot, "_probe", lambda item: pytest.fail("a standalone GIF needs no duration probe"))
     return started
 
 

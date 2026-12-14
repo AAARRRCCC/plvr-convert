@@ -278,8 +278,11 @@ def prefetch(layouts: list[Layout]) -> None:
                 urls.add(op[1])
             elif op[0] == "lines":
                 urls |= {TWEMOJI.format(code=twemoji_code(a["s"])) for line in op[1].lines for a in line if a["kind"] == "emoji"}
-    with ThreadPoolExecutor(8) as ex:
-        list(ex.map(fetch_bytes, urls))
+    if len(urls) > 1:
+        with ThreadPoolExecutor(8) as ex:
+            list(ex.map(fetch_bytes, urls))
+    elif urls:
+        fetch_bytes(urls.pop())
 
 
 def emoji_image(cluster: str, px: int) -> Image.Image | None:
