@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 import httpcore
 import httpx
 import yt_dlp
+from yt_dlp.cookies import LenientSimpleCookie
 
 log = logging.getLogger("convert.resolve")
 
@@ -239,6 +240,17 @@ def is_gif(info: dict, fs: list[Fmt] | None = None) -> bool:
     return any(f.ext == "gif" or _is_gif_url(f.url) for f in fs)
 
 
+def _cookie_header(cookies: str | None) -> str:
+    """yt-dlp keeps the cookies a format needs out of http_headers, as a
+    Set-Cookie style string ("a=1; Domain=..; Path=/; b=2; ..."). TikTok's CDN
+    answers 403 without the ones its page set (tt_chain_token)."""
+    if not cookies:
+        return ""
+    jar = LenientSimpleCookie()
+    jar.load(cookies)
+    return "; ".join(f"{k}={m.value}" for k, m in jar.items())
+
+
 def formats(info: dict) -> list[Fmt]:
     out: list[Fmt] = []
     instagram = (info.get("extractor_key") or "").lower() == "instagram"
@@ -275,6 +287,9 @@ def formats(info: dict) -> list[Fmt]:
             afam = "other"
         headers = {k: v for k, v in (f.get("http_headers") or {}).items()
                    if k.lower() not in ("accept-encoding", "host", "content-length")}
+        jar = _cookie_header(f.get("cookies"))
+        if jar:
+            headers["Cookie"] = jar
         out.append(Fmt(
             id=str(f.get("format_id") or ""), url=url, ext=ext or ("m4a" if kind == "audio" else "mp4"),
             protocol=proto, kind=kind, vcodec=vfam if has_v else None, acodec=afam if has_a else None,
