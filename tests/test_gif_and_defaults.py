@@ -141,7 +141,7 @@ def test_gif_reads_the_video_twice_rather_than_holding_its_frames():
     # each read starts at the clip and stops at its end, the palette read too
     assert argv.count("-i") == 2
     for i in (j for j, a in enumerate(argv) if a == "-i"):
-        assert argv[i - 4:i] == ["-ss", "2.000", "-t", "4.000"]
+        assert argv[i - 4:i] == ["-ss", "2.0000", "-t", "4.0000"]
     assert "-t" not in p.args
 
 

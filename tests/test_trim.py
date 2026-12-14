@@ -60,15 +60,27 @@ def test_a_part_that_starts_late_is_reencoded():
     p = _args({"start": 5, "end": 9})
     assert p.args[p.args.index("-c:v") + 1] == "libx264"
     assert p.args[p.args.index("-c:a") + 1] == "aac"
-    assert p.args[p.args.index("-t") + 1] == "4.000"
+    assert p.args[p.args.index("-t") + 1] == "4.0000"
     assert "cut exactly" in p.label
     argv = planning.build_inputs(p, 5.0)
     assert argv.count("-ss") == 2  # video and audio both start there
 
 
-def test_a_part_that_only_ends_early_is_copied():
+def test_a_part_that_only_ends_early_is_reencoded_too():
     p = _args({"end": 9})
-    assert p.args[p.args.index("-c:v") + 1] == "copy"
+    assert p.args[p.args.index("-c:v") + 1] == "libx264"
+    assert p.args[p.args.index("-t") + 1] == "9.0000"
+
+
+def test_the_whole_video_is_still_copied():
+    p = _args({})
+    assert p.args[p.args.index("-c:v") + 1] == "copy" and "-t" not in p.args
+
+
+def test_preview_matches_the_frame_rate_before_it_wants_sound():
+    v60 = _info({**_f("18", 360, 640), "fps": 30}, {**_f("298", 720, 1280, ac="none"), "fps": 60},
+                {**_f("135", 480, 854, ac="none"), "fps": 30})
+    assert planning.preview(v60).src.id == "298"
 
 
 def test_a_webm_part_is_reencoded_as_vp9():

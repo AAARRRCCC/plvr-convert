@@ -189,7 +189,7 @@ def _in_args(f: Fmt, start: float | None, url: str, extra: list[str] = ()) -> li
         if hdr:
             args += ["-headers", hdr]
     if start:
-        args += ["-ss", f"{start:.3f}"]
+        args += ["-ss", f"{start:.4f}"]
     args += [*extra, "-i", url]
     return args
 
@@ -211,7 +211,7 @@ def make(info: dict, o: dict) -> Plan:
         raise ResolveError("no downloadable streams at that link")
     clip = o["start"] is not None or o["end"] is not None
     meta = _meta_args(info) if o["metadata"] else ["-map_metadata", "-1"]
-    dur = ["-t", f"{o['end'] - (o['start'] or 0):.3f}"] if o["end"] is not None else []
+    dur = ["-t", f"{o['end'] - (o['start'] or 0):.4f}"] if o["end"] is not None else []
     mode = o["mode"]
     if mode == "audio" or not any(f.kind != "audio" for f in fs):
         return _audio(info, fs, o, meta, dur, clip)
@@ -274,11 +274,12 @@ def _video(info, fs, o, v: Fmt, meta, dur, clip) -> Plan:
 
 
 def _cuts_in(o: dict) -> bool:
-    """A part that starts after 0 is re-encoded. A copy can only start on a
-    keyframe, and some sites put those 8s apart (TikTok): the file would begin
-    seconds before the frame picked. A part that only ends early is copied;
-    a copy stops within a frame of the end asked for."""
-    return bool(o["start"])
+    """Any part of a video is re-encoded, so it holds exactly the frames from
+    the start up to, not including, the end. A copy can only start on a
+    keyframe, and some sites put those 8s apart (TikTok): the file began
+    seconds early. A copy's end ran over too, by the frames that depend on
+    one past the cut (2 frames on a TikTok)."""
+    return bool(o["start"]) or o["end"] is not None
 
 
 def _encoded(ext: str) -> str:
@@ -427,15 +428,19 @@ def preview(info: dict) -> Plan:
     if not fs:
         raise ResolveError("this one can't be previewed; type the times instead")
 
+    top = max(f.fps for f in fs)
+
     def fit(f: Fmt):
-        # h264 plays everywhere; sound helps find the part; then the nearest to
+        # h264 plays everywhere; the download's frame rate, so the frame shown
+        # at a handle is a frame of the file (YouTube's small copies of a 60fps
+        # video are 30fps); sound helps find the part; then the nearest to
         # PREVIEW_P, a bigger one over a smaller one when equally near
-        return (f.vcodec == "h264", f.kind == "progressive", -abs(f.p - PREVIEW_P), f.p)
+        return (f.vcodec == "h264", not f.fps or f.fps >= top - 1, f.kind == "progressive", -abs(f.p - PREVIEW_P), f.p)
 
     plain = [f for f in fs if f.direct and f.ext in ("mp4", "m4v", "webm") and not f.hdr]
     if plain:
         f = max(plain, key=fit)
-        return Plan("proxy", f.ext if f.ext != "m4v" else "mp4", "preview." + f.ext, f"preview · {f.p}p · {f.vcodec}", f.size, src=f)
+        return Plan("proxy", f.ext if f.ext != "m4v" else "mp4", "preview." + f.ext, f"preview · {f.p}p · {f.vcodec}", f.size, src=f, inputs=[f])
     h264 = [f for f in fs if f.vcodec == "h264"]
     if not h264:
         raise ResolveError("this one can't be previewed; type the times instead")

@@ -773,7 +773,7 @@ body.dropping .drop{display:grid}
      so the first frame shown is the file's first frame. ---- */
   function trimHtml(m, mode){
     const note = mode === 'gif' ? 'the gif starts and ends on the frames you see.'
-      : 'a part that starts after 0:00 is re-encoded, so it begins on the frame you see.';
+      : 'a part is re-encoded, so it starts and ends on the frames you see.';
     return `<details class="clip" id="clip"><summary>just a part of it</summary>
       <div class="trim">
         <div class="tr-stage"><video playsinline preload="auto"></video><div class="tr-msg">loading a preview…<i hidden><b></b></i></div></div>
@@ -805,22 +805,31 @@ body.dropping .drop{display:grid}
     const hl = $('.tr-h.l', box), hr = $('.tr-h.r', box), sel = $('.tr-sel', box), shl = $('.tr-shade.l', box), shr = $('.tr-shade.r', box);
     const head = $('.tr-head', box), tip = $('.tr-tip', box), play = $('.tr-play', box), len = $('.tr-len', box), reset = $('.tr-reset', box);
     const inS = $('#r-start'), inE = $('#r-end'), stillS = $('.tr-end.l canvas', box), stillE = $('.tr-end.r canvas', box);
-    const FRAME = 1 / 30, GAP = 0.1;
+    // Both ends sit on frame boundaries: a is the first frame kept, b the
+    // first frame dropped, as the server cuts (frames from a up to b). A frame
+    // is shown a quarter frame inside it. The server is sent the start a
+    // quarter frame early and the end 0.4 of one early: ffmpeg counts -t from
+    // the first frame it keeps, not from where it seeked, and with the end
+    // sent at b - Q a cut of whole frames kept one frame over when rounded.
+    let FRAME = 1 / 30, GAP = 0.1;
     let dur = 0, a = 0, b = 0, loaded = false, commitT, playing = false;
+    const snap = t => Math.round(t / FRAME) * FRAME, Q = () => FRAME / 4;
+    const firstAt = () => a + Q(), lastAt = () => Math.max(0, b - FRAME + Q()), whole = () => b >= dur - FRAME / 2;
     const live = () => current === owner && box.isConnected;
 
     const note = (t, pct) => { msg.hidden = !t; msg.firstChild.textContent = t || ''; bar.hidden = pct == null; if(pct != null) bar.firstChild.style.width = (pct * 100).toFixed(1) + '%'; };
     const pct = t => (dur ? t / dur * 100 : 0).toFixed(3) + '%';
     function paint(){
       hl.style.left = shl.style.width = sel.style.left = pct(a);
-      hr.style.left = pct(b); shr.style.width = (100 - (dur ? b / dur * 100 : 100)).toFixed(3) + '%';
-      sel.style.width = (dur ? (b - a) / dur * 100 : 0).toFixed(3) + '%';
+      const be = Math.min(b, dur);
+      hr.style.left = pct(be); shr.style.width = (100 - (dur ? be / dur * 100 : 100)).toFixed(3) + '%';
+      sel.style.width = (dur ? (be - a) / dur * 100 : 0).toFixed(3) + '%';
       head.style.left = pct(v.currentTime || 0);
       hl.setAttribute('aria-valuetext', fmtT(a)); hr.setAttribute('aria-valuetext', fmtT(b));
       if(document.activeElement !== inS) inS.value = a > 0 ? fmtT(a) : '';
-      if(document.activeElement !== inE) inE.value = b < dur ? fmtT(b) : '';
-      len.textContent = `${fmtT(b - a)} of ${fmtT(dur)}`;
-      reset.hidden = !(a > 0 || b < dur);
+      if(document.activeElement !== inE) inE.value = whole() ? '' : fmtT(b);
+      len.textContent = `${fmtT(Math.min(b, dur) - a)} of ${fmtT(dur)}`;
+      reset.hidden = !(a > 0 || !whole());
     }
 
     // seeks queue: while one is running only the newest wanted time is kept
@@ -837,6 +846,23 @@ body.dropping .drop{display:grid}
       v.addEventListener('seeked', done);
       v.currentTime = t;
     }
+    // The stills come from a player of their own, with a slot for each end: a
+    // later seek of the main player can't drop one, as a shared queue did
+    const g = document.createElement('video'); g.muted = true; g.preload = 'auto'; g.playsInline = true;
+    const stillWant = {s: null, e: null}; let stillBusy = false, gReady = null;
+    function still(which){ stillWant[which] = which === 's' ? firstAt() : lastAt(); if(!stillBusy) stillNext(); }
+    async function stillNext(){
+      const which = stillWant.s != null ? 's' : stillWant.e != null ? 'e' : null;
+      if(!which || !live()){ stillBusy = false; return; }
+      stillBusy = true;
+      try{
+        await gReady;
+        const t = stillWant[which]; stillWant[which] = null;
+        await new Promise(ok => { g.onseeked = ok; g.currentTime = t; });
+        grab(which === 's' ? stillS : stillE, g);
+      }catch(e){ stillWant[which] = null; }
+      stillNext();
+    }
     function grab(canvas, from = v){
       if(!from.videoWidth) return;
       const h = 128, w = Math.round(h * from.videoWidth / from.videoHeight);
@@ -848,16 +874,17 @@ body.dropping .drop{display:grid}
       clearTimeout(commitT);
       commitT = setTimeout(() => {
         if(!live()) return;
-        owner.local.start = a > 0.0005 ? +a.toFixed(3) : null;
-        owner.local.end = b < dur - 0.0005 ? +b.toFixed(3) : null;
+        owner.local.start = a > 0 ? +(a - Q()).toFixed(4) : null;
+        owner.local.end = whole() ? null : +(b - FRAME * 0.4).toFixed(4);
         rePrepare();
       }, 250);
     }
     function set(na, nb, show){
-      a = Math.max(0, Math.min(na, dur - GAP)); b = Math.min(dur, Math.max(nb, a + GAP));
+      a = Math.max(0, snap(Math.min(na, dur - GAP)));
+      b = Math.max(a + FRAME, snap(Math.min(dur, Math.max(nb, a + GAP))));
       paint();
-      if(show === 'a') seek(a, () => grab(stillS));
-      else if(show === 'b') seek(Math.max(0, b - FRAME), () => grab(stillE));
+      if(show === 'a'){ seek(firstAt()); still('s'); }
+      else if(show === 'b'){ seek(lastAt()); still('e'); }
     }
 
     // dragging: a handle moves one end, the band between them moves both
@@ -877,7 +904,7 @@ body.dropping .drop{display:grid}
           tip.style.left = pct(at); tip.textContent = fmtT(at);
         };
         move(e);
-        const up = () => { el.removeEventListener('pointermove', move); tip.hidden = true; if(kind === 'm') seek(Math.max(0, b - FRAME), () => { grab(stillE); seek(a, () => grab(stillS)); }); commit(); blip('click'); };
+        const up = () => { el.removeEventListener('pointermove', move); tip.hidden = true; if(kind === 'm'){ seek(firstAt()); still('s'); still('e'); } commit(); blip('click'); };
         el.addEventListener('pointermove', move);
         el.addEventListener('pointerup', up, {once: true});
         el.addEventListener('pointercancel', up, {once: true});
@@ -904,20 +931,20 @@ body.dropping .drop{display:grid}
       commit();
     });
     typed(inS, 'a'); typed(inE, 'b');
-    stillS.onclick = () => { stop(); seek(a); };
-    stillE.onclick = () => { stop(); seek(Math.max(0, b - FRAME)); };
-    reset.onclick = () => { blip('click'); stop(); set(0, dur, 'a'); seek(Math.max(0, dur - FRAME), () => { grab(stillE); seek(0, () => grab(stillS)); }); commit(); };
+    stillS.onclick = () => { stop(); seek(firstAt()); };
+    stillE.onclick = () => { stop(); seek(lastAt()); };
+    reset.onclick = () => { blip('click'); stop(); set(0, dur); seek(firstAt()); still('s'); still('e'); commit(); };
 
     // play part: from the start, or on from the playhead if it is inside, to the end
     function stop(){ if(playing){ playing = false; v.pause(); play.lastChild.textContent = 'play part'; } }
     play.onclick = () => {
       if(playing){ stop(); return; }
-      if(v.currentTime < a || v.currentTime >= b - FRAME) v.currentTime = a;
+      if(v.currentTime < a || v.currentTime >= lastAt()) v.currentTime = firstAt();
       playing = true; play.lastChild.textContent = 'pause';
       v.play().catch(() => stop());
       const tick = () => {
         if(!playing || !live()) return;
-        if(v.currentTime >= b){ stop(); v.currentTime = b - FRAME; }
+        if(v.currentTime >= b - Q()){ stop(); v.currentTime = lastAt(); }
         head.style.left = pct(v.currentTime);
         requestAnimationFrame(tick);
       };
@@ -937,7 +964,6 @@ body.dropping .drop{display:grid}
         await new Promise(ok => { p.onseeked = ok; p.currentTime = Math.min(dur - 0.05, (i + 0.5) * dur / n); });
         g.drawImage(p, i * w, 0, w, H);
       }
-      if(live()){ await new Promise(ok => { p.onseeked = ok; p.currentTime = Math.max(0, dur - FRAME); }); grab(stillE, p); }
       p.removeAttribute('src'); p.load();
     }
 
@@ -961,10 +987,12 @@ body.dropping .drop{display:grid}
         if(!live()) return;
         dur = isFinite(v.duration) && v.duration > 0 ? v.duration : (m.duration || 0);
         if(!dur) throw new Error('the video\'s length is unknown; type the times instead');
+        if(pv.fps > 0) FRAME = 1 / pv.fps;
         loaded = true; note(null); play.disabled = false; requestAnimationFrame(fit);
         const s0 = owner.local.start, e0 = owner.local.end;
+        gReady = new Promise((ok, no) => { g.onloadeddata = ok; g.onerror = no; g.src = src; });
         set(s0 || 0, e0 == null ? dur : e0);
-        seek(a, () => grab(stillS));
+        seek(firstAt()); still('s'); still('e');
         film(src).catch(() => {});
       }catch(e){
         if(live()) note(e.message);
