@@ -99,11 +99,16 @@ def test_preview_endpoint_signs_a_link(monkeypatch):
     async def fake_resolve(url):
         return "k", VIDEO
     monkeypatch.setattr(rs, "resolve", fake_resolve)
+
+    async def fake_rate(f):  # the site gave no frame rate: the header is read
+        return 29.97
+    monkeypatch.setattr(main.stream, "frame_rate", fake_rate)
     c = TestClient(main.app)
     r = c.post("/api/preview", json={"url": "https://example.com/v"})
     assert r.status_code == 200
     j = r.json()
     assert j["method"] == "proxy" and j["url"].startswith("/api/preview/preview.mp4?t=")
+    assert j["fps"] == 29.97
     assert c.get("/api/preview/preview.mp4?t=nonsense").status_code == 403
 
 

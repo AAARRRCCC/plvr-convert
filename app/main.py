@@ -277,7 +277,8 @@ async def api_preview(req: Request):
     except rs.ResolveError as e:
         return err(str(e), 422)
     t = tokens.sign({"u": url, "i": item, "pv": 1})
-    return {"url": f"/api/preview/{p.filename}?t={t}", "method": p.method, "label": p.label, "size": p.size, "fps": p.inputs[0].fps or None}
+    fps = p.inputs[0].fps or (await stream.frame_rate(p.inputs[0]) if p.inputs[0].direct else None)
+    return {"url": f"/api/preview/{p.filename}?t={t}", "method": p.method, "label": p.label, "size": p.size, "fps": fps}
 
 
 @app.get("/api/preview/{name}")

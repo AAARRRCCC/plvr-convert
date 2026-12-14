@@ -56,6 +56,29 @@ async def cover_jpeg(url: str) -> bytes | None:
         return None
 
 
+async def frame_rate(f: Fmt) -> float | None:
+    """The video's frame rate as its file header gives it, for a site that
+    doesn't say (TikTok). Only the header is read, through the tunnel."""
+    try:
+        assert_public(f.url)
+        proc = await asyncio.create_subprocess_exec(
+            os.environ.get("FFPROBE", "ffprobe"), "-v", "error", *PROTOCOLS, "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate", "-of", "csv=p=0", _urlfor(f),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await asyncio.wait_for(proc.communicate(), 8)
+    except Exception:
+        return None
+    for rate in out.decode(errors="replace").strip().split(",")[::-1]:  # avg first, then r
+        n, _, d = rate.partition("/")
+        try:
+            fps = float(n) / float(d or 1)
+        except (ValueError, ZeroDivisionError):
+            continue
+        if 1 <= fps <= 240:
+            return round(fps, 3)
+    return None
+
+
 def _urlfor(f: Fmt) -> str:
     """ffmpeg opens plain files through the loopback tunnel, so its reads and
     seeks become ranged requests with the site's headers; HLS stays direct."""
