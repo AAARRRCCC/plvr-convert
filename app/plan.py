@@ -109,6 +109,7 @@ class Plan:
     cover: str | None = None          # a thumbnail to attach, audio only
     tags: dict = field(default_factory=dict)        # mp3: written by app.id3 ahead of the stream
     fallbacks: list = field(default_factory=list)   # plans to try if this one fails on start
+    in_args: list[str] = field(default_factory=list)  # ffmpeg: before each input's -i, after its -ss
 
     @property
     def mime(self) -> str:
@@ -174,7 +175,7 @@ def _container(o: dict, v: Fmt, a: Fmt | None) -> str:
 PROTOCOLS = ["-protocol_whitelist", "http,https,tcp,tls,crypto"]
 
 
-def _in_args(f: Fmt, start: float | None, url: str) -> list[str]:
+def _in_args(f: Fmt, start: float | None, url: str, extra: list[str] = ()) -> list[str]:
     """One -i and what goes before it. `url` is what ffmpeg should open: the
     loopback tunnel for a plain file, the upstream URL itself for an HLS playlist."""
     args: list[str] = list(PROTOCOLS)
@@ -189,14 +190,14 @@ def _in_args(f: Fmt, start: float | None, url: str) -> list[str]:
             args += ["-headers", hdr]
     if start:
         args += ["-ss", f"{start:.3f}"]
-    args += ["-i", url]
+    args += [*extra, "-i", url]
     return args
 
 
 def build_inputs(plan: Plan, start: float | None, urlfor=lambda f: f.url) -> list[str]:
     args: list[str] = []
     for f in plan.inputs:
-        args += _in_args(f, start, urlfor(f))
+        args += _in_args(f, start, urlfor(f), plan.in_args)
     if plan.cover and not plan.tags:  # an mp3 cover goes into the tag instead, see app.id3
         args += PROTOCOLS + ["-i", plan.cover]
     return args
@@ -352,14 +353,20 @@ def _gif(info, fs, o, dur, *, force_native: bool = False) -> Plan:
         filters.append(f"fps={fps}")
     if w != "native":
         filters.append(f"scale='min({w},iw)':-2:flags=lanczos")
-    prefix = (",".join(filters) + ",") if filters else ""
-    vf = f"{prefix}split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
-    args = ["-map", "0:v:0", "-an", "-vf", vf] + dur + ["-loop", "0", "-f", "gif", "pipe:1"]
+    chain = ",".join(filters) or "null"
+    # The palette comes from a first read of the video and the frames from a
+    # second. palettegen gives its palette only at the end, so split from one
+    # read held every frame until then: 1.5 GB for a 20s 576x1024 TikTok at
+    # 30fps, past the pod's limit. Two reads peak near 160 MB, in the same time.
+    # The duration goes on both inputs so the palette read stops there too.
+    fc = (f"[0:v:0]{chain},palettegen=stats_mode=diff[p];[1:v:0]{chain}[b];"
+          "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle[g]")
+    args = ["-filter_complex", fc, "-map", "[g]", "-an", "-loop", "0", "-f", "gif", "pipe:1"]
     w_tag = "native" if w == "native" else f"{w}w"
     w_lbl = "native" if w == "native" else f"{w}px"
     fps_lbl = "native fps" if fps == "native" else f"{fps}fps"
     label = "gif · native" if (w == "native" and fps == "native") else f"gif · {w_lbl} · {fps_lbl}"
-    return Plan("ffmpeg", "gif", filename(info, o, "gif", w_tag, None, "gif"), label, 0, inputs=[v], args=args)
+    return Plan("ffmpeg", "gif", filename(info, o, "gif", w_tag, None, "gif"), label, 0, inputs=[v, v], args=args, in_args=dur)
 
 
 def _out(ext: str) -> list[str]:

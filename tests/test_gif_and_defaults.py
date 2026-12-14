@@ -103,10 +103,10 @@ def test_gif_plan_defaults_to_native_in_auto_mode():
     assert p.method == "ffmpeg"
     assert p.ext == "gif"
     assert p.label == "gif · native"
-    vf = p.args[p.args.index("-vf") + 1]
-    assert vf.startswith("split[a][b];")
-    assert "fps=" not in vf
-    assert "palettegen" in vf
+    fc = p.args[p.args.index("-filter_complex") + 1]
+    assert fc.startswith("[0:v:0]null,palettegen")
+    assert "fps=" not in fc
+    assert "[1:v:0]null[b]" in fc
     assert "-loop" in p.args
 
 
@@ -126,9 +126,23 @@ def test_gif_explicit_resize_and_fps():
     p = planning.make(g, planning.normalize({"mode": "gif", "gif_width": 480, "gif_fps": 15}))
     assert p.ext == "gif"
     assert p.label == "gif · 480px · 15fps"
-    vf = p.args[p.args.index("-vf") + 1]
-    assert "fps=15" in vf
-    assert "scale='min(480,iw)':-2:flags=lanczos" in vf
+    fc = p.args[p.args.index("-filter_complex") + 1]
+    assert fc.count("fps=15,scale='min(480,iw)':-2:flags=lanczos") == 2
+
+
+def test_gif_reads_the_video_twice_rather_than_holding_its_frames():
+    """palettegen answers only at the end; from one read, split would hold
+    every frame until then (1.5 GB for a 20s 576x1024 clip)."""
+    g = _twitter_gif()
+    p = planning.make(g, planning.normalize({"mode": "gif", "start": 2, "end": 6}))
+    assert len(p.inputs) == 2 and p.inputs[0] is p.inputs[1]
+    assert "split" not in p.args[p.args.index("-filter_complex") + 1]
+    argv = planning.build_inputs(p, 2.0)
+    # each read starts at the clip and stops at its end, the palette read too
+    assert argv.count("-i") == 2
+    for i in (j for j, a in enumerate(argv) if a == "-i"):
+        assert argv[i - 4:i] == ["-ss", "2.000", "-t", "4.000"]
+    assert "-t" not in p.args
 
 
 def test_video_defaults_to_highest_quality_and_gif_settings():
