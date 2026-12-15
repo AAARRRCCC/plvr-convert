@@ -47,7 +47,7 @@ def post(i: int, likes: int = 0, media: list | None = None) -> dict:
 def test_homepage():
     r = client().get("/", follow_redirects=False)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
-    assert f"To embed a post in chat, replace x.com in the link with {HOST}." in re.sub(r"<[^>]+>", "", r.text)
+    assert f"To embed a post in Discord, replace x.com in the link with {HOST}." in re.sub(r"<[^>]+>", "", r.text)
 
 
 def test_homepage_keeps_guide_flags_and_substack_redirect():

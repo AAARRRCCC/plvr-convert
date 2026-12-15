@@ -113,7 +113,7 @@ strong {{ color: {PINK} }}
   strong {{ color: #ff86b8 }}
 }}
 </style>
-<main>To embed a post in chat, replace <b>x.com</b> in the link with <strong>{host}</strong>.</main>
+<main>To embed a post in Discord, replace <b>x.com</b> in the link with <strong>{host}</strong>.</main>
 </html>"""
 
 
