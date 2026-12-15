@@ -96,6 +96,27 @@ def text(page: Page, **v) -> str:
 
 # ------------------------------------------------------------------- html ---
 
+def home_html(host: str) -> str:
+    host = _html.escape(host)
+    return f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{host}</title>
+<style>
+body {{ margin: 0; min-height: 100svh; display: grid; place-items: center;
+       font: 1.125rem/1.6 system-ui, sans-serif; color: #31252b; background: #fffafb }}
+main {{ padding: 1.25rem; text-align: center; text-wrap: balance; overflow-wrap: anywhere }}
+strong {{ color: {PINK} }}
+@media (prefers-color-scheme: dark) {{
+  body {{ color: #fffafb; background: #1c1619 }}
+  strong {{ color: #ff86b8 }}
+}}
+</style>
+<main>To embed a post in chat, replace <b>x.com</b> in the link with <strong>{host}</strong>.</main>
+</html>"""
+
+
 CSS = """
 @font-face{font-family:Silkscreen;src:url(/guide/silkscreen.ttf) format("truetype")}
 body{margin:0;padding:12px 8px 24px;background:#fbe3ec repeating-linear-gradient(45deg,#fbe3ec 0 4px,#f6d0de 4px 8px);

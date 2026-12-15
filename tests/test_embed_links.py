@@ -44,6 +44,21 @@ def post(i: int, likes: int = 0, media: list | None = None) -> dict:
 
 # ------------------------------------------------------------------ guide ---
 
+def test_homepage():
+    r = client().get("/", follow_redirects=False)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert f"To embed a post in chat, replace x.com in the link with {HOST}." in re.sub(r"<[^>]+>", "", r.text)
+
+
+def test_homepage_keeps_guide_flags_and_substack_redirect():
+    c = client()
+    for flag in ("help", "workflows"):
+        r = c.get(f"/?{flag}", headers={"Accept": "text/html"}, follow_redirects=False)
+        assert guide.PAGES[flag].heading in r.text
+    r = c.get(f"https://substack.{HOST}/", follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "https://substack.com/"
+
+
 def test_guide_for_a_chat_app():
     c = client()
     for path, page in (("/help", "help"), ("/someone/status/5?help", "help"), ("/workflows", "workflows"),

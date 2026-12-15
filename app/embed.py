@@ -214,7 +214,7 @@ class _Unpaste:
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http" and (m := PASTED.match(scope["path"])):
-            scope = dict(scope, path=scope["path"][m.end():] or "/")
+            scope = dict(scope, path=scope["path"][m.end():] or "/", pasted=True)
             scope["raw_path"] = scope["path"].encode("latin-1", "replace")
         await self.app(scope, receive, send)
 
@@ -1300,6 +1300,8 @@ async def post(path: str, req: Request):
     page = guide.PAGES.get("help" if f.help else "workflows" if f.workflows else path.strip("/").lower())
     if page:
         return _guide(req, page, bot)
+    if x and path == "/" and not req.scope.get("pasted"):
+        return HTMLResponse(guide.home_html(_host(req)))
     if pid and (bot or f.raw):
         return await _profile(req, pid, f, discord)
     if tid and (f.cancel or bot or f.raw) and (r := await shard.forward(req, _owner_key(tid))):
