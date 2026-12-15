@@ -104,9 +104,9 @@ def home_html(host: str) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{host}</title>
 <style>
-body {{ margin: 0; min-height: 100svh; display: grid; place-items: center;
-       font: 1.125rem/1.6 system-ui, sans-serif; color: #31252b; background: #fffafb }}
-main {{ padding: 1.25rem; text-align: center; text-wrap: balance; overflow-wrap: anywhere }}
+body {{ margin: 0; font: 1.125rem/1.6 system-ui, sans-serif; color: #31252b; background: #fffafb }}
+main {{ box-sizing: border-box; min-height: 100svh; padding: 1.25rem; align-content: center;
+       text-align: center; text-wrap: balance; overflow-wrap: anywhere }}
 strong {{ color: {PINK} }}
 @media (prefers-color-scheme: dark) {{
   body {{ color: #fffafb; background: #1c1619 }}
