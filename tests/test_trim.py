@@ -66,6 +66,32 @@ def test_youtube_retry_needs_both_tracks_and_does_not_apply_to_other_sites():
         assert [alt.ext for alt in p.fallbacks] == ["mkv"]
 
 
+@pytest.mark.parametrize("errors,expected", [
+    (["Sign in to confirm you're not a bot"], None),
+    (["Sign in to confirm you're not a bot"] * 2, "verification"),
+    (["Private video. Sign in"], "login"),
+])
+def test_youtube_verification_retries_only_once(monkeypatch, errors, expected):
+    calls = []
+
+    def extract(self, url, download):
+        calls.append(url)
+        if len(calls) <= len(errors):
+            raise rs.yt_dlp.utils.DownloadError("ERROR: [youtube] id: " + errors[len(calls) - 1])
+        return VIDEO
+
+    monkeypatch.setattr(rs.yt_dlp.YoutubeDL, "extract_info", extract)
+    monkeypatch.setattr(rs.time, "sleep", lambda _: None)
+    url = "https://youtu.be/example"
+    if expected:
+        with pytest.raises(rs.ResolveError, match=expected):
+            rs._extract(url)
+        assert calls == [url] * len(errors)
+    else:
+        assert rs._extract(url)["id"] == VIDEO["id"]
+        assert calls == [url, url]
+
+
 def test_youtube_audio_retry_keeps_the_requested_format():
     p = planning.make(YOUTUBE, planning.normalize({"mode": "audio", "aformat": "m4a"}))
     alt = p.fallbacks[0]

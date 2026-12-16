@@ -378,10 +378,20 @@ def _extract(url: str) -> dict:
     from . import insta
     with yt_dlp.YoutubeDL(ydl_opts()) as ydl:
         ig = insta.attach(ydl) if insta.is_post(url) else None
-        try:
-            info = ydl.extract_info(url, download=False)
-        except yt_dlp.utils.DownloadError as e:
-            raise ResolveError(_friendly(str(e))) from None
+        for attempt in range(2):
+            try:
+                info = ydl.extract_info(url, download=False)
+                break
+            except yt_dlp.utils.DownloadError as e:
+                msg = str(e).lower()
+                # YouTube sometimes asks for verification on a public video
+                # and serves it on the next request. Don't retry private videos.
+                if "[youtube]" not in msg or "not a bot" not in msg:
+                    raise ResolveError(_friendly(str(e))) from None
+                if attempt:
+                    raise ResolveError("YouTube is asking for verification, try again later") from None
+                log.info("YouTube requested verification, retrying once")
+                time.sleep(1)
     if not info:
         raise ResolveError("nothing found at that link")
     info = ydl.sanitize_info(info)
