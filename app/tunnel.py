@@ -34,6 +34,10 @@ INPUT_TTL = 6 * 3600
 _client: httpx.AsyncClient | None = None
 
 
+class UpstreamRefused(ResolveError):
+    """The upstream file returned an HTTP error before streaming began."""
+
+
 def client() -> httpx.AsyncClient:
     global _client
     if _client is None:
@@ -88,7 +92,7 @@ async def _plain(url: str, headers: dict, range_header: str | None) -> Fetched:
     resp = await client().send(client().build_request("GET", url, headers=headers), stream=True)
     if resp.status_code >= 400:
         await resp.aclose()
-        raise ResolveError(f"the site refused the file ({resp.status_code})")
+        raise UpstreamRefused(f"the site refused the file ({resp.status_code})")
     it = resp.aiter_bytes(CHUNK)
     first = await _first(it)
     out = {k: resp.headers[k] for k in ("content-length", "content-range", "accept-ranges", "last-modified", "etag") if k in resp.headers}
@@ -115,7 +119,7 @@ async def _chunked(f: Fmt, headers: dict, rng: tuple[int, int | None] | None) ->
         resp = await client().send(client().build_request("GET", f.url, headers=h), stream=True)
         if resp.status_code >= 400:
             await resp.aclose()
-            raise ResolveError(f"the site refused the file ({resp.status_code})")
+            raise UpstreamRefused(f"the site refused the file ({resp.status_code})")
         return resp
 
     last = end if end is not None else start + size - 1

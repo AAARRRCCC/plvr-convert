@@ -151,7 +151,8 @@ def _best_audio(fs: list[Fmt], want: str | None) -> Fmt | None:
     # a known codec first (an HLS variant that reports none is less likely to work), then
     # the original track (yt-dlp marks dubs with a lower preference), then the
     # codec the container supports, a plain file over a playlist, then bitrate
-    return max(auds, key=lambda f: (f.acodec != "other", f.lang_pref > 0, f.acodec == want if want else 0, f.direct, f.abr or f.tbr))
+    return max(auds, key=lambda f: (f.acodec != "other", f.lang_pref > 0, f.acodec == want if want else 0,
+                                    f.direct, f.abr or f.tbr, f.source_pref))
 
 
 def _container(o: dict, v: Fmt, a: Fmt | None) -> str:
@@ -209,6 +210,34 @@ def make(info: dict, o: dict) -> Plan:
     fs = formats(info)
     if not fs:
         raise ResolveError("no downloadable streams at that link")
+    plan = _make(info, fs, o)
+    # YouTube can list direct files whose first read returns 403. Changing
+    # containers retries the same URLs. Try independent HLS inputs first.
+    hls = _youtube_hls(info, fs, plan)
+    if hls:
+        opts = dict(o, container=plan.ext, aformat=plan.ext)
+        alt = _make(info, hls, opts)
+        if alt.ext == plan.ext:
+            plan.fallbacks[0:0] = [alt, *(p for p in alt.fallbacks if p.ext == plan.ext)]
+    return plan
+
+
+def _youtube_hls(info: dict, fs: list[Fmt], plan: Plan) -> list[Fmt]:
+    if (info.get("extractor_key") or info.get("extractor") or "").lower() != "youtube":
+        return []
+    inputs = [plan.src] if plan.src else plan.inputs
+    if not any(f.direct for f in inputs):
+        return []
+    hls = [f for f in fs if f.protocol == "m3u8"]
+    # Never turn a video into audio only, or drop its soundtrack on retry.
+    if any(f.kind != "audio" for f in inputs) and not any(f.kind != "audio" for f in hls):
+        return []
+    if any(f.kind != "video" for f in inputs) and not any(f.kind != "video" for f in hls):
+        return []
+    return hls
+
+
+def _make(info: dict, fs: list[Fmt], o: dict) -> Plan:
     clip = o["start"] is not None or o["end"] is not None
     meta = _meta_args(info) if o["metadata"] else ["-map_metadata", "-1"]
     dur = ["-t", f"{o['end'] - (o['start'] or 0):.4f}"] if o["end"] is not None else []
@@ -253,17 +282,16 @@ def _video(info, fs, o, v: Fmt, meta, dur, clip) -> Plan:
         acodec = ["-c:a", "aac", "-b:a", "192k"]
     if a is not None and ext == "webm" and a.acodec not in ("opus", "vorbis"):
         acodec = ["-c:a", "libopus", "-b:a", "160k"]
-    out = _out(ext)
     if _cuts_in(o):
         vc, ac = _encoders(ext)
         plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, _encoded(ext)), f"{qual} · {_encoded(ext)} · cut exactly", 0, inputs=inputs,
-                    args=maps + vc + ac + dur + meta + out)
+                    args=maps + vc + ac + dur + meta + _out(ext))
         if ext != "mkv":
             vc, ac = _encoders("mkv")
             plan.fallbacks.append(Plan("ffmpeg", "mkv", filename(info, o, "mkv", qual, "h264"), f"{qual} · h264 · cut exactly (mkv)", 0, inputs=inputs,
                                        args=maps + vc + ac + dur + meta + _out("mkv")))
         return plan
-    args = maps + ["-c:v", "copy"] + acodec + dur + meta + out
+    args = maps + ["-c:v", "copy"] + acodec + dur + meta + _out(ext, a or v)
     plan = Plan("ffmpeg", ext, filename(info, o, ext, qual, v.vcodec), f"{qual} · {v.vcodec} · {'remuxed' if len(inputs) == 1 else 'merged'}", size, inputs=inputs, args=args)
     if ext != "mkv":
         # mkv takes any codec pair; the last resort when the chosen container refuses
@@ -332,9 +360,9 @@ def _audio(info, fs, o, meta, dur, clip) -> Plan:
         fmt = {"aac": "m4a", "opus": "opus", "mp3": "mp3", "vorbis": "ogg", "flac": "flac"}.get(codec or "", "m4a")
     unknown = codec == "other" and fmt == "m4a"  # an HLS track that didn't say; almost always aac
     copy = unknown or (fmt == "m4a" and codec == "aac") or (fmt == "opus" and codec == "opus") or (fmt == "mp3" and codec == "mp3") or (fmt == "ogg" and codec in ("vorbis", "opus")) or (fmt == "flac" and codec == "flac")
-    if copy and not src_is_audio and _cuts_in(o):
+    if copy and (not src_is_audio or not a.direct) and _cuts_in(o):
         # sound copied out of a video starts at the video's keyframe before the
-        # cut; an audio-only file seeks to within a packet, so it is still copied
+        # cut. HLS also seeks by segment. A plain audio file seeks by packet.
         copy = unknown = False
     br = o["abitrate"] + "k"
     label = f"{fmt} · {'copied' if copy else 'converted'}"
@@ -350,6 +378,7 @@ def _audio(info, fs, o, meta, dur, clip) -> Plan:
         codec_args = {"mp3": ["-c:a", "libmp3lame", "-b:a", br], "m4a": ["-c:a", "aac", "-b:a", br], "opus": ["-c:a", "libopus", "-b:a", br],
                       "ogg": ["-c:a", "libvorbis", "-b:a", br], "wav": ["-c:a", "pcm_s16le"], "flac": ["-c:a", "flac"]}[fmt]
     ext = fmt
+    out = _out(ext, a if copy else None)
     args = ["-map", "0:a:0", "-vn"] + codec_args + dur + meta
     cover = None
     thumb = info.get("thumbnail")
@@ -363,12 +392,12 @@ def _audio(info, fs, o, meta, dur, clip) -> Plan:
     elif fmt == "m4a" and o["cover"] and o["metadata"] and thumb:
         cover = thumb
         plan.cover = cover
-        plan.args = ["-map", "0:a:0", "-map", "1:v:0", "-c:v", "mjpeg", "-vf", "scale='min(600,iw)':-2", "-disposition:v:0", "attached_pic"] + codec_args + dur + meta + _out(ext)
+        plan.args = ["-map", "0:a:0", "-map", "1:v:0", "-c:v", "mjpeg", "-vf", "scale='min(600,iw)':-2", "-disposition:v:0", "attached_pic"] + codec_args + dur + meta + out
         # the thumbnail may fail to fetch or decode; the audio is then sent without it
         plan.fallbacks.append(Plan("ffmpeg", ext, plan.filename, label, plan.size, inputs=[a],
-                                   args=["-map", "0:a:0", "-vn"] + codec_args + dur + meta + _out(ext)))
+                                   args=["-map", "0:a:0", "-vn"] + codec_args + dur + meta + out))
     else:
-        plan.args = args + _out(ext)
+        plan.args = args + out
     if unknown:
         # if it wasn't aac after all, the muxer refuses; convert instead
         plan.fallbacks.append(Plan("ffmpeg", ext, plan.filename, f"{fmt} · converted", 0, inputs=[a],
@@ -440,20 +469,39 @@ def preview(info: dict) -> Plan:
     plain = [f for f in fs if f.direct and f.ext in ("mp4", "m4v", "webm") and not f.hdr]
     if plain:
         f = max(plain, key=fit)
-        return Plan("proxy", f.ext if f.ext != "m4v" else "mp4", "preview." + f.ext, f"preview · {f.p}p · {f.vcodec}", f.size, src=f, inputs=[f])
+        plan = Plan("proxy", f.ext if f.ext != "m4v" else "mp4", "preview." + f.ext, f"preview · {f.p}p · {f.vcodec}", f.size, src=f, inputs=[f])
+        hls = _youtube_hls(info, every, plan)
+        if plan.ext == "mp4" and any(v.vcodec == "h264" for v in hls):
+            plan.fallbacks.append(_preview_hls(hls, fit))
+        return plan
+    return _preview_hls(every, fit)
+
+
+def _preview_hls(fs, fit) -> Plan:
     h264 = [f for f in fs if f.vcodec == "h264"]
     if not h264:
         raise ResolveError("this one can't be previewed; type the times instead")
     f = max(h264, key=fit)
-    maps = ["-map", "0:v:0", "-map", "0:a:0?"] if f.kind == "progressive" else ["-map", "0:v:0"]
-    return Plan("ffmpeg", "mp4", "preview.mp4", f"preview · {f.p}p · copied", 0, inputs=[f],
-                args=maps + ["-c", "copy"] + _out("mp4"))
+    a = _best_audio(fs, "aac") if f.kind == "video" else None
+    maps = ["-map", "0:v:0", "-map", "1:a:0" if a else "0:a:0?"]
+    return Plan("ffmpeg", "mp4", "preview.mp4", f"preview · {f.p}p · copied", 0, inputs=[f, a] if a else [f],
+                args=maps + ["-c", "copy"] + _out("mp4", a or f))
 
 
-def _out(ext: str) -> list[str]:
-    args = ["-f", MUXER.get(ext, ext)]
+def _out(ext: str, copied_audio: Fmt | None = None) -> list[str]:
+    args = []
+    flags = FRAG
+    # ADTS supplies the AAC configuration in the first packet. Let FFmpeg
+    # read it before writing the MP4 header, and bound audio-only fragments
+    # too (there are no video keyframes to flush them).
+    if ext in ("mp4", "m4a") and copied_audio and copied_audio.protocol == "m3u8" and copied_audio.acodec == "aac":
+        args += ["-bsf:a", "aac_adtstoasc"]
+        flags = "frag_keyframe+delay_moov+default_base_moof"
+        if ext == "m4a":
+            args += ["-frag_duration", "1000000"]
+    args += ["-f", MUXER.get(ext, ext)]
     if ext in ("mp4", "m4a", "mov"):
-        args += ["-movflags", FRAG]
+        args += ["-movflags", flags]
     if ext == "mp4":
         args += ["-strict", "-2"]  # opus in mp4 is fine but ffmpeg wants to be asked
     return args + ["pipe:1"]

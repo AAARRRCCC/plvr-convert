@@ -201,6 +201,7 @@ class Fmt:
     lang: str | None
     headers: dict[str, str] = field(default_factory=dict)
     chunk: int = 0  # read in ranged pieces this big; the site throttles a plain GET
+    source_pref: int = 0
 
     @property
     def direct(self) -> bool:
@@ -253,7 +254,7 @@ def _cookie_header(cookies: str | None) -> str:
 
 def formats(info: dict) -> list[Fmt]:
     out: list[Fmt] = []
-    instagram = (info.get("extractor_key") or "").lower() == "instagram"
+    extractor = (info.get("extractor_key") or info.get("extractor") or "").lower()
     for f in info.get("formats") or [info]:
         url = f.get("url")
         if not url:
@@ -277,10 +278,15 @@ def formats(info: dict) -> list[Fmt]:
         if not has_v and not has_a:
             continue
         kind = "progressive" if has_v and has_a else ("video" if has_v else "audio")
-        if instagram and kind == "progressive" and vc is None and ext == "mp4":
+        if extractor == "instagram" and kind == "progressive" and vc is None and ext == "mp4":
             # Instagram's plain mp4s (its video_versions, which yt-dlp lists with no
             # codec or size) are always h264; its labelled dash streams are vp9.
             vfam = "h264"
+        # YouTube's low/high HLS audio renditions omit CODECS and bitrate.
+        # Both carry ADTS AAC. yt-dlp ranks the high one by source_preference.
+        if extractor == "youtube" and proto == "m3u8" and kind == "audio" and not afam:
+            if str(f.get("format_id")).split("-")[0] in ("233", "234"):
+                afam = "aac"
         if has_v and vfam is None:
             vfam = "other"
         if has_a and afam is None:
@@ -300,6 +306,7 @@ def formats(info: dict) -> list[Fmt]:
             lang_pref=int(f.get("language_preference") if f.get("language_preference") is not None else 0),
             lang=f.get("language"), headers=headers,
             chunk=int((f.get("downloader_options") or {}).get("http_chunk_size") or 0),
+            source_pref=int(f.get("source_preference") or 0),
         ))
     return out
 

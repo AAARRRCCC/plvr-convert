@@ -31,6 +31,75 @@ VIDEO = _info(
     _f("140", None, None, vc="none", ext="m4a"),
 )
 
+YOUTUBE = _info(
+    *VIDEO["formats"],
+    _f("231", 480, 854, ac="none", proto="m3u8_native"),
+    _f("270", 1080, 1920, ac="none", proto="m3u8_native"),
+    dict(_f("233", None, None, vc="none", ac=None, proto="m3u8_native"), source_preference=0),
+    dict(_f("234", None, None, vc="none", ac=None, proto="m3u8_native"), source_preference=1),
+)
+
+
+def test_youtube_retries_with_independent_inputs_before_changing_container():
+    p = planning.make(YOUTUBE, planning.normalize({}))
+    assert [f.id for f in p.inputs] == ["137", "140"]
+    alt, mkv = p.fallbacks
+    assert alt.ext == p.ext == "mp4" and mkv.ext == "mkv"
+    assert [f.id for f in alt.inputs] == ["270", "234"]
+    assert "aac_adtstoasc" in alt.args and "aac_adtstoasc" not in p.args
+    assert "delay_moov" in alt.args[alt.args.index("-movflags") + 1]
+
+
+def test_youtube_retry_keeps_clip_and_quality_cap():
+    p = planning.make(YOUTUBE, planning.normalize({"start": 83, "end": 92, "quality": "480"}))
+    alt = p.fallbacks[0]
+    assert [f.id for f in alt.inputs] == ["231", "234"]
+    assert planning.build_inputs(alt, 83).count("83.0000") == 2
+    assert alt.args[alt.args.index("-t") + 1] == "9.0000"
+    assert "libx264" in alt.args and "aac_adtstoasc" not in alt.args
+
+
+def test_youtube_retry_needs_both_tracks_and_does_not_apply_to_other_sites():
+    video_only_hls = _info(*YOUTUBE["formats"][:-2])
+    for info in (video_only_hls, dict(YOUTUBE, extractor_key="Other")):
+        p = planning.make(info, planning.normalize({}))
+        assert [alt.ext for alt in p.fallbacks] == ["mkv"]
+
+
+def test_youtube_audio_retry_keeps_the_requested_format():
+    p = planning.make(YOUTUBE, planning.normalize({"mode": "audio", "aformat": "m4a"}))
+    alt = p.fallbacks[0]
+    assert alt.ext == "m4a" and alt.inputs[0].id == "234"
+    assert "aac_adtstoasc" in alt.args and "-frag_duration" in alt.args
+    p = planning.make(YOUTUBE, planning.normalize({"mode": "audio", "aformat": "opus"}))
+    assert p.fallbacks[0].ext == "opus" and "libopus" in p.fallbacks[0].args
+
+
+def test_youtube_refused_preview_returns_whole_mp4_with_audio(monkeypatch):
+    async def resolve(url):
+        return "k", YOUTUBE
+
+    async def refused(f, byte_range):
+        assert f.id == "18" and byte_range == "bytes=0-"
+        raise main.tunnel.UpstreamRefused("the site refused the file (403)")
+
+    async def remux(p, start):
+        assert [f.id for f in p.inputs] == ["231", "234"]
+        assert "aac_adtstoasc" in p.args and start is None
+
+        async def rest():
+            yield b"body"
+        return main.stream.Started(b"header", rest())
+
+    monkeypatch.setattr(rs, "resolve", resolve)
+    monkeypatch.setattr(main.tunnel, "fetch", refused)
+    monkeypatch.setattr(main.stream, "ffmpeg", remux)
+    c = TestClient(main.app)
+    payload = main.tokens.sign({"u": "https://example.com/v", "pv": 1})
+    r = c.get("/api/preview/preview.mp4?t=" + payload, headers={"Range": "bytes=0-"})
+    assert r.status_code == 200 and r.content == b"headerbody"
+    assert r.headers["content-type"] == "video/mp4" and "content-range" not in r.headers
+
 
 def test_preview_prefers_sound_then_the_size_nearest_480():
     p = planning.preview(VIDEO)

@@ -36,7 +36,13 @@ class Started:
 
 async def proxy(plan: Plan, range_header: str | None) -> Started:
     assert plan.src is not None
-    got = await tunnel.fetch(plan.src, range_header)
+    try:
+        got = await tunnel.fetch(plan.src, range_header)
+    except tunnel.UpstreamRefused:
+        if not plan.fallbacks:
+            raise
+        # A remux has its own byte offsets. Return the whole file with 200.
+        return await ffmpeg(plan.fallbacks[0], None)
     log.info("stream proxy %s: %s", plan.ext, plan.label)
     return Started(got.first, got.rest, got.status, got.headers)
 
