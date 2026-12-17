@@ -60,20 +60,56 @@ def assert_public(url: str) -> None:
     public_addresses(p.hostname)
 
 
+# One answer for a name that doesn't exist and a name that points inside the
+# network. Two answers told anyone which names the home network has (cluster DNS
+# forwards to the router), one link at a time.
+UNREACHABLE = "that address isn't reachable from here"
+
+
 def public_addresses(host: str) -> list[str]:
     """What `host` resolves to, refused unless every address is public."""
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise ResolveError("that host doesn't resolve") from None
+        raise ResolveError(UNREACHABLE) from None
     out: list[str] = []
     for _fam, _t, _p, _c, sa in infos:
-        ip = ipaddress.ip_address(sa[0])
-        if not ip.is_global:
-            raise ResolveError("that address isn't reachable from here")
+        if not _is_public(sa[0]):
+            raise ResolveError(UNREACHABLE)
         if sa[0] not in out:
             out.append(sa[0])
     return out
+
+
+def _is_public(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr).is_global
+    except ValueError:
+        return False
+
+
+# yt-dlp opens its own connections and follows redirects itself, so
+# assert_public on the pasted link says nothing about the next hop (2026-12-16
+# pentest: a public redirector 302'd /api/resolve to 127.0.0.1:8080). Each of
+# its handlers (urllib, requests, websockets) looks the host up with
+# socket.getaddrinfo on the thread that runs extract_info, so on that thread
+# the lookup only ever answers with public addresses. A hop anywhere else fails
+# before a socket opens, and the socket can only go to an address that passed,
+# so a name that answers differently the second time gains nothing. Off every
+# other thread the lookup is untouched. YTDLP_PROXY would move the lookups to
+# the proxy and around this; the cluster NetworkPolicy still holds there.
+_getaddrinfo = socket.getaddrinfo
+_guarded = threading.local()
+
+
+def _public_getaddrinfo(host, *args, **kwargs):
+    infos = _getaddrinfo(host, *args, **kwargs)
+    if getattr(_guarded, "on", False) and not all(_is_public(sa[0]) for *_, sa in infos):
+        raise socket.gaierror(socket.EAI_NONAME, "not a public address")
+    return infos
+
+
+socket.getaddrinfo = _public_getaddrinfo
 
 
 # assert_public checks the link someone pasted; these check every connection
@@ -91,10 +127,10 @@ class _Public(httpcore.AsyncNetworkBackend):
                 return await self.inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 err = e
-        raise err or ResolveError("that host doesn't resolve")
+        raise err or ResolveError(UNREACHABLE)
 
     async def connect_unix_socket(self, path, timeout=None, socket_options=None):
-        raise ResolveError("that address isn't reachable from here")
+        raise ResolveError(UNREACHABLE)
 
     async def sleep(self, seconds: float) -> None:
         await self.inner.sleep(seconds)
@@ -111,10 +147,10 @@ class _PublicSync(httpcore.NetworkBackend):
                 return self.inner.connect_tcp(ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 err = e
-        raise err or ResolveError("that host doesn't resolve")
+        raise err or ResolveError(UNREACHABLE)
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
-        raise ResolveError("that address isn't reachable from here")
+        raise ResolveError(UNREACHABLE)
 
     def sleep(self, seconds: float) -> None:
         self.inner.sleep(seconds)
@@ -375,6 +411,14 @@ def cached(key: str) -> dict | None:
 
 
 def _extract(url: str) -> dict:
+    _guarded.on = True
+    try:
+        return _ydl_extract(url)
+    finally:
+        _guarded.on = False
+
+
+def _ydl_extract(url: str) -> dict:
     from . import insta
     with yt_dlp.YoutubeDL(ydl_opts()) as ydl:
         ig = insta.attach(ydl) if insta.is_post(url) else None
@@ -402,6 +446,8 @@ def _extract(url: str) -> dict:
 
 def _friendly(msg: str) -> str:
     m = msg.lower()
+    if "not a public address" in m:
+        return UNREACHABLE
     if "unsupported url" in m:
         return "that site isn't supported, or the link isn't a video page"
     if "private video" in m or "login required" in m or "sign in" in m:
@@ -418,11 +464,11 @@ def _friendly(msg: str) -> str:
         return "the site is rate limiting the cluster right now, try again in a minute"
     if "timed out" in m or "timeout" in m:
         return "the site took too long to answer"
-    # yt-dlp prefixes "ERROR: [extractor] id: message"; keep the message, first sentence
-    import re
-    tail = re.sub(r"^(ERROR:\s*)?(\[[^\]]+\]\s*)?([\w-]+:\s*)?", "", msg.strip()).split("\n")[0]
-    tail = re.split(r"(?<=[a-z])\.\s", tail)[0]
-    return (tail[:160] or "couldn't read that link").rstrip(".")
+    # Anything else stays in the log. yt-dlp's own text named the host, port
+    # and errno of each connection it tried, which made this a port scanner
+    # for whatever the server could reach.
+    log.info("unrecognised yt-dlp error: %s", msg.strip().split("\n")[0][:300])
+    return "couldn't read that link"
 
 
 async def resolve(url: str) -> tuple[str, dict]:

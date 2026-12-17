@@ -116,6 +116,66 @@ def test_a_card_image_redirected_inside_is_not_fetched(monkeypatch):
     assert fake.hosts == [PUBLIC_IP]
 
 
+# ------------------------------------------------------------------ yt-dlp ---
+
+@pytest.fixture
+def guarded_dns(monkeypatch):
+    """The real lookup swapped for the fake one underneath the guard, so the
+    guard itself runs; yt-dlp's connections go through it like the app's."""
+    fake = socket.getaddrinfo
+    looked_up = []
+
+    def lookup(host, *a, **kw):
+        looked_up.append(host)
+        return fake(host, *a, **kw)
+
+    monkeypatch.setattr(rs, "_getaddrinfo", lookup)
+    monkeypatch.setattr(socket, "getaddrinfo", rs._public_getaddrinfo)
+    return looked_up
+
+
+def test_off_the_extract_thread_lookups_are_untouched(guarded_dns):
+    assert socket.getaddrinfo("inside.example", 80)[0][4][0] == "10.0.0.5"
+
+
+@pytest.mark.parametrize("host", ["inside.example", "router.example", "127.0.0.1"])
+def test_on_the_extract_thread_only_public_addresses_resolve(guarded_dns, host):
+    rs._guarded.on = True
+    try:
+        assert socket.getaddrinfo("public.example", 443)[0][4][0] == PUBLIC_IP
+        with pytest.raises(socket.gaierror):
+            socket.getaddrinfo(host, 80)
+    finally:
+        rs._guarded.on = False
+
+
+@pytest.mark.parametrize("url", ["http://inside.example/x", "http://127.0.0.1:1/", "http://router.example/"])
+def test_yt_dlp_cannot_open_an_inside_address(guarded_dns, url):
+    """What a redirect hop looks like to yt-dlp: a URL it opens itself, which
+    the pasted-link check never saw. It fails before any socket, and the
+    message is the same one a name that doesn't exist gets."""
+    with pytest.raises(rs.ResolveError) as e:
+        rs._extract(url)
+    assert str(e.value) == rs.UNREACHABLE
+    assert rs._guarded.on is False
+    assert guarded_dns
+
+
+def test_a_name_that_does_not_exist_reads_the_same_as_an_inside_one():
+    with pytest.raises(rs.ResolveError) as missing:
+        rs.assert_public("http://nosuch.example/")
+    with pytest.raises(rs.ResolveError) as inside:
+        rs.assert_public("http://inside.example/")
+    assert str(missing.value) == str(inside.value) == rs.UNREACHABLE
+
+
+def test_raw_yt_dlp_errors_are_not_shown():
+    raw = ("ERROR: [generic] Unable to download webpage: HTTPConnection(host='127.0.0.1', port=1): "
+           "Failed to establish a new connection: [Errno 111] Connection refused")
+    assert "127.0.0.1" not in rs._friendly(raw)
+    assert rs._friendly(raw) == "couldn't read that link"
+
+
 # ------------------------------------------------------------------ images ---
 
 def serve(monkeypatch, handler) -> None:
