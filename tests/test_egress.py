@@ -138,7 +138,7 @@ def test_off_the_extract_thread_lookups_are_untouched(guarded_dns):
     assert socket.getaddrinfo("inside.example", 80)[0][4][0] == "10.0.0.5"
 
 
-@pytest.mark.parametrize("host", ["inside.example", "router.example", "127.0.0.1"])
+@pytest.mark.parametrize("host", ["inside.example", "router.example", "127.0.0.1", "nosuch.example"])
 def test_on_the_extract_thread_only_public_addresses_resolve(guarded_dns, host):
     rs._guarded.on = True
     try:
@@ -149,7 +149,8 @@ def test_on_the_extract_thread_only_public_addresses_resolve(guarded_dns, host):
         rs._guarded.on = False
 
 
-@pytest.mark.parametrize("url", ["http://inside.example/x", "http://127.0.0.1:1/", "http://router.example/"])
+@pytest.mark.parametrize("url", ["http://inside.example/x", "http://127.0.0.1:1/", "http://router.example/",
+                                 "http://nosuch.example/"])
 def test_yt_dlp_cannot_open_an_inside_address(guarded_dns, url):
     """What a redirect hop looks like to yt-dlp: a URL it opens itself, which
     the pasted-link check never saw. It fails before any socket, and the

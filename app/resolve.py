@@ -103,8 +103,15 @@ _guarded = threading.local()
 
 
 def _public_getaddrinfo(host, *args, **kwargs):
-    infos = _getaddrinfo(host, *args, **kwargs)
-    if getattr(_guarded, "on", False) and not all(_is_public(sa[0]) for *_, sa in infos):
+    if not getattr(_guarded, "on", False):
+        return _getaddrinfo(host, *args, **kwargs)
+    # A name that doesn't exist fails the same way as one that points inside,
+    # or a redirect hop would still tell the two apart.
+    try:
+        infos = _getaddrinfo(host, *args, **kwargs)
+    except socket.gaierror:
+        infos = []
+    if not infos or not all(_is_public(sa[0]) for *_, sa in infos):
         raise socket.gaierror(socket.EAI_NONAME, "not a public address")
     return infos
 
