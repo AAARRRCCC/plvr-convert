@@ -20,6 +20,17 @@ from app import card, embed, flags, guide, profile, shard, shot, tweet
 from app import resolve as rs
 from test_embed_scale import BROWSER, DISCORDBOT, TELEGRAM, Live
 
+
+STAMP = r"r=[0-9a-f]{8}"
+
+
+def stamped(url: str) -> str:
+    """A pattern for a render's link: `url` with the r= that every one carries."""
+    base, _, name = url.rpartition("/")
+    if "/m/q/" in base:
+        return re.escape(base) + f"(?:&|&amp;){STAMP}/" + re.escape(name)
+    return re.escape(base + "/q/") + f"{STAMP}/" + re.escape(name)
+
 HOST = "embed.example"
 
 
@@ -117,7 +128,7 @@ def test_profile_for_discord_is_its_image(timeline):
     with Live(embed.app) as live:
         r = httpx.get(f"{live.url}/Someone", headers={"User-Agent": DISCORDBOT, "Host": HOST})
         img = re.search(r'og:image" content="([^"]+)"', r.text).group(1)
-        assert img == f"https://{HOST}/m/u_someone.png"
+        assert re.fullmatch(stamped(f"https://{HOST}/m/u_someone.png"), img)
         assert "og:title" not in r.text          # Discord's page is the image alone
         png = httpx.get(live.url + urlsplit(img).path, timeout=30)
     assert png.status_code == 200 and png.headers["content-type"] == "image/png"
@@ -126,7 +137,7 @@ def test_profile_for_discord_is_its_image(timeline):
 
 def test_profile_top_and_other_fetchers(timeline):
     r = client().get("/someone?top&theme=light", headers={"User-Agent": TELEGRAM})
-    assert f"https://{HOST}/m/q/theme=light&amp;top=1/u_someone.png" in r.text
+    assert re.search(stamped(f"https://{HOST}/m/q/theme=light&amp;top=1/u_someone.png"), r.text)
     assert 'og:title" content="Someone (@someone)"' in r.text and 'og:url" content="https://x.com/someone"' in r.text
     assert ("someone", profile.TOP_FROM, None) in timeline
 
@@ -151,7 +162,7 @@ def test_a_whole_link_pasted_after_the_host():
 
 def test_a_pasted_profile_link_renders_for_a_chat_app(timeline):
     r = client().get("/https://x.com/someone?top", headers={"User-Agent": TELEGRAM})
-    assert f"https://{HOST}/m/q/top=1/u_someone.png" in r.text
+    assert re.search(stamped(f"https://{HOST}/m/q/top=1/u_someone.png"), r.text)
 
 
 def test_reserved_and_missing_profiles_go_to_x(timeline):
@@ -339,14 +350,14 @@ def test_lone_gif_goes_to_discord_as_the_gif_alone(gif_post):
     # a page, not a redirect: Discord plays an image as a gif only when the
     # link it shows ends in .gif
     assert r.status_code == 200
-    assert f'og:image" content="https://{HOST}/m/q/media=1/1.gif"' in r.text and 'content="image/gif"' in r.text
+    assert re.search('og:image" content="' + stamped(f"https://{HOST}/m/q/media=1/1.gif") + '"', r.text) and 'content="image/gif"' in r.text
     assert "og:title" not in r.text
     assert gif_post == ["?media=1"]
 
 
 def test_lone_gif_for_other_fetchers_is_the_real_gif(gif_post):
     r = client().get("/someone/status/1?media", headers={"User-Agent": TELEGRAM})
-    assert f"https://{HOST}/m/q/media=1/1.gif" in r.text and 'content="image/gif"' in r.text
+    assert re.search(stamped(f"https://{HOST}/m/q/media=1/1.gif"), r.text) and 'content="image/gif"' in r.text
 
 
 def _gif_render(d, tid: str, size: int = 6, served: float | None = None) -> str:

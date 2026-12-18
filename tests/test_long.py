@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 
@@ -18,7 +19,7 @@ import pytest
 from app import card, embed, flags, shard, shot, substack
 from app import resolve as rs
 from test_embed_scale import DISCORDBOT, TELEGRAM
-from test_embed_links import post
+from test_embed_links import post, stamped
 from test_substack import LONG, raw
 
 HOST = "embed.example"
@@ -80,12 +81,12 @@ def test_discord_gets_the_plain_embed_while_a_long_video_renders_and_the_video_a
         assert r.status_code == 200 and f"https://{HOST}/m/" not in r.text
         # every other chat app gets the tags it always did
         r = await c.get(NOTE, headers={"User-Agent": TELEGRAM})
-        assert f'og:video" content="https://{HOST}/m/ss_5.mp4"' in r.text
+        assert re.search('og:video" content="' + stamped(f"https://{HOST}/m/ss_5.mp4") + '"', r.text)
         hold["go"].set()
         meta = await embed._jobs["ss_5"]
         assert meta["long"] is True
         r = await c.get(NOTE, headers={"User-Agent": DISCORDBOT})
-        assert r.status_code == 302 and r.headers["location"] == f"https://{HOST}/m/ss_5.mp4"
+        assert r.status_code == 302 and re.fullmatch(stamped(f"https://{HOST}/m/ss_5.mp4"), r.headers["location"])
         r = await c.get("/m/ss_5.mp4")
         assert r.content == b"video"
     browse(test)
@@ -98,7 +99,7 @@ def test_a_video_that_fits_goes_to_discord_at_once(monkeypatch):
     async def test(c):
         hold["go"] = asyncio.Event()
         r = await c.get(NOTE, headers={"User-Agent": DISCORDBOT})
-        assert r.status_code == 302 and r.headers["location"] == f"https://{HOST}/m/ss_5.mp4"
+        assert r.status_code == 302 and re.fullmatch(stamped(f"https://{HOST}/m/ss_5.mp4"), r.headers["location"])
         hold["go"].set()
         assert "long" not in await embed._jobs["ss_5"]
     browse(test)

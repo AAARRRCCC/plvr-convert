@@ -987,9 +987,15 @@ def _og(req: Request, m: dict, bare: bool = False) -> str:
 def _file(base: str, m: dict, ext: str) -> str:
     """A render's file link, its flags in the path: Discord's image proxy
     folds a query string into the name, and a gif whose link no longer ends
-    in .gif is shown as a still."""
+    in .gif is shown as a still.
+
+    The proxy keeps what it fetched by link, so the link carries r=, which
+    changes with the build and the render's size: a post drawn anew is a
+    new link, not the old picture fitted to the new size. flags.parse
+    ignores r."""
+    r = hashlib.sha1(f"{VERSION} {m['width']}x{m['height']}".encode()).hexdigest()[:8]
     q = m.get("query", "")
-    return f"{base}/m/q/{q[1:]}/{m['id']}.{ext}" if q else f"{base}/m/{m['id']}.{ext}"
+    return f"{base}/m/q/{q[1:] + '&' if q else ''}r={r}/{m['id']}.{ext}"
 
 
 def _lead(post: dict) -> dict | None:

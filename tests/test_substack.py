@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from app import card, embed, profile, shard, shot, substack
 from app import resolve as rs
+from test_embed_links import stamped
 from test_embed_scale import BROWSER, DISCORDBOT, TELEGRAM
 
 HOST = "embed.example"
@@ -247,7 +248,7 @@ def test_on_substack_dot_this_host_every_path_is_substacks(notes):
     r = c.get("/writer/status/123", headers={"User-Agent": DISCORDBOT}, follow_redirects=False)
     assert r.headers["location"] == "https://substack.com/writer/status/123" and notes == []
     r = c.get("/@writer/note/c-123", headers={"User-Agent": DISCORDBOT})
-    assert f'og:image" content="https://{SUB}/m/ss_123.png"' in r.text
+    assert re.search('og:image" content="' + stamped(f"https://{SUB}/m/ss_123.png") + '"', r.text)
     assert c.get("/m/ss_123.png").headers["content-type"] == "image/png"
     # the guide's links are x.com's, on the host itself
     text = c.get("/help", headers={"User-Agent": "curl/8"}).text
@@ -257,10 +258,22 @@ def test_on_substack_dot_this_host_every_path_is_substacks(notes):
 def test_a_note_for_discord_is_its_image(notes):
     c = client()
     r = c.get("/@writer/note/c-123?q=2", headers={"User-Agent": DISCORDBOT})
-    assert f'og:image" content="https://{HOST}/m/q/q=2/ss_123.png"' in r.text
+    assert re.search('og:image" content="' + stamped(f"https://{HOST}/m/q/q=2/ss_123.png") + '"', r.text)
     assert notes[0] == ("123", 2)
-    r = c.get("/m/q/q=2/ss_123.png")
-    assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+    for path in ("/m/q/q=2/ss_123.png", re.search(r'og:image" content="https://[^/]+([^"]+)"', r.text).group(1).replace("&amp;", "&")):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+
+
+def test_a_render_drawn_anew_is_a_new_link(monkeypatch):
+    """Discord's proxy keeps an image by its link: a new drawing needs a new one."""
+    m = {"id": "ss_1", "width": 1196, "height": 940, "query": "?q=2"}
+    one = embed._file("https://h", m, "png")
+    assert re.fullmatch(stamped("https://h/m/q/q=2/ss_1.png"), one)
+    assert embed._file("https://h", dict(m, height=1348), "png") != one
+    monkeypatch.setattr(embed, "VERSION", "next")
+    assert embed._file("https://h", m, "png") != one
+    assert embed.flags.parse({"r": "0a1b2c3d", "q": "2"}) == embed.flags.parse({"q": "2"})
 
 
 def test_a_note_for_other_fetchers_names_substack(notes):
@@ -278,7 +291,7 @@ def test_a_substack_profile_for_discord(notes):
     c = client()
     r = c.get("/@Writer?top", headers={"User-Agent": DISCORDBOT})
     img = re.search(r'og:image" content="([^"]+)"', r.text).group(1)
-    assert img == f"https://{HOST}/m/q/top=1/su_writer.png"
+    assert re.fullmatch(stamped(f"https://{HOST}/m/q/top=1/su_writer.png"), img)
     assert ("Writer", profile.TOP_FROM, None) in notes
     r = c.get("/m/q/top=1/su_writer.png")
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
@@ -312,7 +325,7 @@ def long_note(monkeypatch):
 
 def test_a_long_note_video_is_rendered_by_default(long_note):
     r = client().get("/@writer/note/c-5", headers={"User-Agent": DISCORDBOT}, follow_redirects=False)
-    assert r.status_code == 302 and r.headers["location"] == f"https://{HOST}/m/ss_5.mp4"
+    assert r.status_code == 302 and re.fullmatch(stamped(f"https://{HOST}/m/ss_5.mp4"), r.headers["location"])
     assert long_note == ["ss_5"]
 
 
