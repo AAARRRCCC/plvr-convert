@@ -1,8 +1,9 @@
 """Lay out a Substack note the way substack.com shows it on the note's own
 page, for card.py to draw: the avatar beside the name, its age and the
 handle, with Subscribe and the menu dots on the right; the text the width of
-the column under them; one image at its own size, or several in a row of
-equal height that the column's edge cuts off; a quoted note, an article, or
+the column under them; one image at its own size, or several each shown
+whole in a grid (substack.com scrolls them in a row the column's edge cuts
+off, which a still card can't); a quoted note, an article, or
 a passage picked out of one as Substack's cards; the action row; and under a
 rule, the likes and restacks and the date.
 
@@ -25,7 +26,6 @@ from .card import S, Cell, Layout, Text, _line
 PAD = 16
 W = card.COL - 2 * PAD     # the column: 566 here, 568 on substack.com
 AVATAR = 36
-ROW = 300                  # several media stand in a row this tall
 TALL = 420                 # one is drawn at its own size, no taller than this
 RADIUS = 12
 TZ = os.environ.get("NOTE_TZ", "America/New_York")   # the zone the date under a note is told in
@@ -103,16 +103,14 @@ def layout(post: dict, theme: str = "dark", stats: bool = True, now: float | Non
     L = Layout(card.COL * S, 0, T)
     ops = L.ops
 
-    def put(it: dict, x: float, y: float, w: float, h: float, corners: tuple, show: float | None = None) -> None:
-        """One media item; `show` is how much of its width is left showing
-        where the row is cut off. A video cut off is drawn as its still."""
-        clip = (px(x + show) - px(x),) if show is not None and show < w else ()
+    def put(it: dict, x: float, y: float, w: float, h: float, corners: tuple, fit: str = "cover") -> None:
+        """One media item."""
         if it["kind"] == "photo":
-            ops.append(("image", it["url"], px(x), px(y), px(w), px(h), px(RADIUS), corners, "cover", *clip))
+            ops.append(("image", it["url"], px(x), px(y), px(w), px(h), px(RADIUS), corners, fit))
             return
-        if not clip and not it.get("still"):
-            L.cells.append(Cell(px(x), px(y), px(w), px(h), "cover", it, px(RADIUS), corners))
-        ops.append(("poster", it.get("poster"), px(x), px(y), px(w), px(h), px(RADIUS), corners, "cover", *clip))
+        if not it.get("still"):
+            L.cells.append(Cell(px(x), px(y), px(w), px(h), fit, it, px(RADIUS), corners))
+        ops.append(("poster", it.get("poster"), px(x), px(y), px(w), px(h), px(RADIUS), corners, fit))
 
     def media(items: list[dict], x: float, y: float, w: float) -> float:
         if len(items) == 1:
@@ -125,21 +123,16 @@ def layout(post: dict, theme: str = "dark", stats: bool = True, now: float | Non
             bh = bw * ih / iw if iw and ih else w * 9 / 16
             put(it, x, y, bw, bh, (True,) * 4)
             return bh
-        cx, end = x, x + w
-        for it in items:
-            a = (it.get("w") or 16) / (it.get("h") or 9)
-            iw = ROW * min(max(a, card.ASPECT[0]), card.ASPECT[1])
-            show = min(iw, end - cx)
-            if show < 1:
-                break
-            whole = show >= iw
-            put(it, cx, y, iw, ROW, (True, whole, whole, True), show)
-            cx += iw + 8
-        if cx - 8 > end:
-            # the button that scrolls the row on
-            ops.append(("fill", px(end - 44), px(y + ROW / 2 - 16), px(32), px(32), px(16), (38, 38, 38, 230)))
-            ops.append(("icon", "s_next", px(end - 36), px(y + ROW / 2 - 8), px(16), ON_CARD))
-        return ROW
+        # several: every one whole, in the grid an X post's are laid out in,
+        # rounded only at the grid's outer corners
+        boxes, h = card.media_boxes(items, x, y, w, (True,) * 4)
+        left = min(b[1] for b in boxes)
+        right = max(b[1] + b[3] for b in boxes)
+        for it, bx, by, bw, bh, fit in boxes:
+            top, bottom = by <= y + 0.5, by + bh >= y + h - 0.5
+            l, r = bx <= left + 0.5, bx + bw >= right - 0.5
+            put(it, bx, by, bw, bh, (l and top, r and top, r and bottom, l and bottom), fit)
+        return h
 
     def quote(q: dict, x: float, y: float, w: float, depth: int) -> float:
         """A quoted note as Substack's card; returns its height."""
@@ -260,8 +253,7 @@ def layout(post: dict, theme: str = "dark", stats: bool = True, now: float | Non
         ops.append(("lines", t, px(x0), px(y)))
         y += t.height
     if post["media"]:
-        # a row of several sits a little further down than one alone
-        y += 24 if len(post["media"]) > 1 else 12
+        y += 12
         y += media(post["media"], x0, y, w)
     if post.get("quote"):
         y += 12

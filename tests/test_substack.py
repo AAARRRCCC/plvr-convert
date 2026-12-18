@@ -169,20 +169,20 @@ def photos(*sizes) -> dict:
     return substack._normalize(raw(1, attachments=[{"type": "image", "imageUrl": UPLOAD, "imageWidth": w, "imageHeight": h} for w, h in sizes]))
 
 
-def test_several_images_stand_in_a_row_the_edge_cuts_off():
-    L = card.layout(photos((1024, 739), (554, 692)))
-    first, second = [op for op in L.ops if op[0] == "image"]
+def test_several_images_are_each_shown_whole():
     S = card.S
-    # each 300 tall at its own shape, 8 apart
-    assert first[5] == second[5] == 300 * S
-    assert first[4] == round(300 * 1024 / 739 * S) and second[2] - (first[2] + first[4]) in (8 * S - 1, 8 * S, 8 * S + 1)
-    # the second is cut where the column ends, its right corners with it
-    assert len(first) == 9 and second[9] == card.COL * S - 16 * S - second[2]
-    assert second[7] == (True, False, False, True)
-    assert any(op[0] == "icon" and op[1] == "s_next" for op in L.ops)
-    # all of them fitting: nothing cut, no button
-    L = card.layout(photos((200, 300), (200, 300)))
-    assert all(len(op) == 9 for op in L.ops if op[0] == "image") and not any(op[1] == "s_next" for op in L.ops if op[0] == "icon")
+    left, right = 16 * S, (card.COL - 16) * S
+    for sizes in (((1024, 739), (554, 692)), ((1024, 739),) * 2, ((800, 600),) * 4, ((200, 300), (200, 300))):
+        L = card.layout(photos(*sizes))
+        ims = [op for op in L.ops if op[0] == "image"]
+        assert len(ims) == len(sizes)
+        # nothing cut off: every one inside the column, none clipped
+        assert all(len(op) == 9 and op[2] >= left - 1 and op[2] + op[4] <= right + 1 for op in ims)
+        assert not any(op[0] == "icon" and op[1] == "s_next" for op in L.ops)
+    # the two side by side, rounded only on the outside
+    first, second = [op for op in card.layout(photos((1024, 739), (554, 692))).ops if op[0] == "image"]
+    assert first[3] == second[3] and second[2] > first[2]
+    assert first[7] == (True, False, False, True) and second[7] == (False, True, True, False)
 
 
 def test_one_image_is_drawn_at_half_its_pixels():
